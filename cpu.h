@@ -1,0 +1,125 @@
+// cpu.h: the emulated ARM64 processor's state and small helpers shared by
+// emu.c (integer instructions, loading, system calls) and fpsimd.c (floating
+// point and SIMD instructions).
+#pragma once
+
+#include <stdint.h>
+#include <string.h>
+
+// One 128-bit SIMD/floating-point register, viewed in different sizes:
+// as 16 bytes, 8 halves, 4 words or 2 doublewords, or as floats/doubles.
+typedef union {
+    uint8_t b[16];
+    uint16_t h[8];
+    uint32_t s[4];
+    uint64_t d[2];
+    float f[4];
+    double df[2];
+} Vreg;
+
+// Everything an ARM64 processor remembers between instructions
+typedef struct {
+    uint64_t x[31];       // general registers x0..x30 (x30 is the "link register")
+    uint64_t sp;          // stack pointer
+    uint64_t pc;          // program counter: address of the current instruction
+    int n, z, c, v;       // condition flags: Negative, Zero, Carry, oVerflow
+    Vreg vr[32];          // SIMD/floating-point registers v0..v31 (also seen as q, d, s, h, b)
+    uint32_t fpcr, fpsr;  // floating-point control and status registers
+    uint64_t tpidr;       // thread pointer register (TPIDR_EL0), used by C libraries
+    uint64_t executed;    // how many instructions ran (for the statistics)
+    int returned;         // set when a function started by callGuest() has returned
+    int errnoValue;       // the thread's errno, for __errno()
+    uint64_t exclusiveStamp;  // for ldxr/stxr: the lock handover count at the exclusive load (+1, 0 = none)
+    int hostStub;         // the host function this thread is in right now, +1 (0 = running ARM64 code)
+} Cpu;
+
+// Stops the emulator with a message about an instruction it cannot run
+_Noreturn void fail(Cpu* cpu, const char* what, uint32_t insn);
+
+// Pulls a group of bits out of an instruction: bits(insn, 9, 5) = bits 9..5
+static inline uint32_t bits(uint32_t insn, int hi, int lo) { return (insn >> lo) & ((1u << (hi - lo + 1)) - 1); }
+
+// Sign extension: treats the lowest `width` bits as a signed number
+static inline int64_t signExtend(uint64_t value, int width)
+{
+    return (int64_t)(value << (64 - width)) >> (64 - width);
+}
+
+// Register number 31 means two different things depending on the instruction:
+// the stack pointer (sp) or the "zero register" (xzr: reads 0, writes vanish).
+static inline uint64_t getReg(Cpu* cpu, int r, int isSp)
+{
+    if (r == 31) return isSp ? cpu->sp : 0;
+    return cpu->x[r];
+}
+
+// sf = 1: a 64-bit x register. sf = 0: a 32-bit w register, the upper half
+// is set to zero (that is how ARM64 works).
+static inline void setReg(Cpu* cpu, int r, uint64_t value, int isSp, int sf)
+{
+    if (!sf) value = (uint32_t)value;
+    if (r == 31) {
+        if (isSp) cpu->sp = value;
+        return;
+    }
+    cpu->x[r] = value;
+}
+
+// The program's memory sits at the same addresses inside the emulator's own
+// process, so an ARM64 address is a valid pointer here.
+static inline uint64_t load(uint64_t addr, int bytes)
+{
+    uint64_t v = 0;
+    memcpy(&v, (void*)(uintptr_t)addr, (size_t)bytes);
+    return v;
+}
+
+static inline void store(uint64_t addr, uint64_t value, int bytes)
+{
+    memcpy((void*)(uintptr_t)addr, &value, (size_t)bytes);
+}
+
+int conditionHolds(Cpu* cpu, int cond);
+
+// A Linux system call with ARM64 numbering: number in x8, arguments in x0..x5, result in x0 (emu.c)
+void systemCall(Cpu* cpu);
+
+// Floating point and SIMD (fpsimd.c): returns 1 if it handled the instruction
+int executeFpSimd(Cpu* cpu, uint32_t insn);
+
+// ---- running ARM64 functions from C (emu.c)
+// Calls the ARM64 function at `fn` with up to 8 integer arguments and runs it
+// until it returns. Returns its result (x0). Can be nested: a host function
+// called from ARM64 code may call back into ARM64 code (qsort's comparator).
+uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs);
+extern uint64_t guestReturnAddress;
+Cpu* threadsMainCpu(void);                   // the main thread's Cpu (threads.c)
+
+// ---- loading shared libraries (loader.c)
+struct Library;
+struct Library* loadLibrary(Cpu* cpu, const char* path);
+uint64_t findSymbol(const char* name);       // an exported symbol of any loaded library, or 0
+const char* stubName(int stub);
+const char* stubNameAt(uint64_t pc);
+int describeGuestAddress(uint64_t addr, char* out, int size);
+int profileEnabled(void);            // profile.c (ARM64EMU_PROFILE=1)
+void profileSample(Cpu* cpu);
+void profileHostCall(int stub);
+// libdl for the ARM64 code (loader.c)
+void dlOpen(Cpu* cpu);
+void dlSym(Cpu* cpu);
+void dlClose(Cpu* cpu);
+void dlError(Cpu* cpu);
+void dlAddr(Cpu* cpu);
+void dlIteratePhdr(Cpu* cpu);   // the host function whose stub is at pc, or NULL
+
+// ---- host functions: C code that ARM64 libraries can call (hostlib.c)
+#define HOST_MISSING (-2)                     // "nobody provides this": stops with a message when called
+#define HOST_DATA (-3)                        // a variable, not a function
+int hostFunctionIndex(const char* name);      // -1 if the emulator does not provide it
+uint64_t hostDataAddress(const char* name);
+enum { STUB_HOST, STUB_CALLBACK, STUB_NATIVE, STUB_MISSING };
+void hostStubSet(int stub, int kind, uint64_t value);   // what stub number `stub` runs
+int hostIsThreadFunction(int index);          // index from hostFunctionIndex() is a threads.c function
+int hostKeepsName(const char* name);          // with an embedding program: still use the emulator's version
+void hostCall(Cpu* cpu, int stub);            // runs the host function behind a stub

@@ -1,0 +1,16 @@
+# Build output
+/arm64emu
+/libarm64emu.a
+/build/
+
+# Test programs and their output (made by `make` / `make test`)
+/tests/arm64/
+/tests/native/
+/tests/hello
+/tests/fptest-v80
+/tests/fptest-v81
+/tests/fptest-native
+/tests/bench-arm64
+/tests/bench-native
+/tests/*.txt
+!/tests/api-expected.txt

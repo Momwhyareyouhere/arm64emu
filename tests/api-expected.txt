@@ -1,0 +1,9 @@
+native_mix = 87654253251
+native_half(9) = 4.50
+cb_add(40, 2) = 42
+cb_scale(3, 1.5) = 4.50
+cb_reenter(12) = 145
+strlen("emulator") = 8
+data_value = 4242
+api_main returned 77
+call_ptr through a callback stub = 1234

@@ -1,0 +1,105 @@
+# arm64emu
+
+An ARM64 (AArch64) emulator in C for Linux on x86-64 PCs. It runs ARM64 Linux
+and Android code: whole static programs, or Android shared libraries (`.so`)
+that it loads, links and calls itself. It was written for
+[rbxrt](https://github.com/Momwhyareyouhere/rbxrt), which uses it to run the
+phone (arm64-v8a) engine of an Android app on a PC.
+
+It is an interpreter: it reads each ARM64 instruction, works out what it means
+and does it. Guest memory is the PC's own memory (an ARM64 address is a real
+address), so loads and stores are plain memory accesses.
+
+## What it can do
+
+- **Integer instructions**, branches, loads/stores, system registers
+- **Floating point and SIMD (NEON)**: arithmetic, conversions, compares,
+  shifts (also rounding and saturating ones), narrowing/widening, lane moves,
+  across-lane reductions
+- **Atomics**: load-exclusive/store-exclusive and the ARMv8.1 LSE instructions
+  (`cas`, `casp`, `ldadd`, `swp`, ...)
+- **Threads**: every ARM64 thread is a real PC thread. One global lock lets only
+  one of them run ARM64 code at a time; a thread gives it up when it blocks
+  (mutexes, condition variables, `sleep`, host calls)
+- **A loader for Android libraries**: ELF `ET_DYN`, Android's packed `APS2` and
+  `RELR` relocations, constructors, `dlopen`/`dlsym`/`dl_iterate_phdr`
+- **A small Android C library**: the libc, math and pthread functions such
+  libraries import run natively on the PC (`hostlib.c`, `threads.c`)
+
+Not supported: crypto and CRC32 instructions, half-precision (fp16), SVE.
+`getauxval(AT_HWCAP)` reports only what is there (FP, ASIMD, atomics), so
+libraries pick code paths the emulator can run.
+
+## Building and testing
+
+Needs a C compiler, and clang with lld for the ARM64 test programs.
+
+```sh
+make            # the arm64emu program, libarm64emu.a and the tests
+make test       # runs the tests
+make bench      # speed: the same program natively and in the emulator
+```
+
+The tests build the same C sources twice, for the PC and for ARM64, and the
+emulator's output must match the PC's bit for bit (floats are printed as raw
+bits). Every new instruction gets a case in `tests/fptest.c`, with the edge
+cases that matter: saturation, NaN, -0, shifts by the full lane width.
+
+## Using it
+
+```sh
+./arm64emu program                          # a static ARM64 Linux program
+./arm64emu --lib libfoo.so --call foo 1 2   # load a library, call a function
+```
+
+As a library (`libarm64emu.a`, see `arm64emu.h`), a program embeds the
+emulator, loads a library and calls into it. It can supply the imports itself
+(`a64_set_resolver`): as callbacks into its own code, or as native functions
+that the ARM64 code then calls directly.
+
+```c
+a64_set_resolver(resolve, gocall);
+Cpu* cpu = a64_new_thread(0);
+a64_load(cpu, "libfoo.so");
+uint64_t r = a64_call(cpu, a64_symbol("foo"), args, 2);
+```
+
+## Finding problems
+
+| Setting | What it does |
+| --- | --- |
+| `ARM64EMU_PROFILE=1` | every 30 s: instructions/s, lock handovers/s, CPU use, the hottest guest code (library + offset) and the most called imports |
+| `ARM64EMU_STATS=1` | the number of instructions at the end |
+| `ARM64EMU_TRACE=1` | every instruction (very slow, very long) |
+| `ARM64EMU_VERBOSE=1` | loader messages: missing imports, `dlopen`, `dlsym` |
+| `ARM64EMU_BACKTRACE=1` | the PC-side call chain on a crash |
+
+A crash prints the ARM64 `pc` and `lr` as library + offset;
+`a64_dump_threads()` prints where every thread is and which import it is
+inside. For a stripped library, disassemble around an offset with
+`llvm-objdump -d --start-address=0x... --stop-address=0x... libfoo.so`.
+An unknown instruction stops the emulator with its encoding and address.
+
+## Files
+
+| File | Contents |
+| --- | --- |
+| `emu.c` | the main loop, integer and memory instructions, atomics, system calls, crash reports |
+| `fpsimd.c` | floating point and SIMD |
+| `loader.c` | loading, relocating and linking libraries |
+| `hostlib.c` | the C library functions, run natively |
+| `threads.c` | threads, the global lock, mutexes, condition variables |
+| `profile.c` | the profiler (`ARM64EMU_PROFILE`) |
+| `api.c`, `arm64emu.h`, `nativecall.S` | the library interface |
+| `tests/` | test programs, built for both processors |
+
+## Speed
+
+About 60 times slower than the PC running the same code natively (`make
+bench`: 63 million ARM64 instructions a second). The next steps are a decode
+cache (decoding each instruction once, not every time it runs) and later a
+JIT, which translates ARM64 code into x86-64 code.
+
+## License
+
+arm64emu is free software under the [GNU General Public License v3.0](LICENSE).
