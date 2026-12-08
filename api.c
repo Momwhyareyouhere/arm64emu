@@ -46,6 +46,38 @@ uint64_t a64_call(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
     return r;
 }
 
+uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* a, uint64_t* fpResult)
+{
+    globalLock();
+    for (int i = 0; i < a->nv && i < 8; i++) {
+        memset(&cpu->vr[i], 0, sizeof cpu->vr[i]);
+        cpu->vr[i].d[0] = a->v[i];
+    }
+    // stack arguments go below the current stack pointer (16-byte aligned), as a caller pushes them
+    uint64_t savedSp = cpu->sp;
+    if (a->nstack > 0) {
+        cpu->sp = (cpu->sp - 8 * (uint64_t)a->nstack) & ~15ull;
+        memcpy((void*)(uintptr_t)cpu->sp, a->stack, 8 * (size_t)a->nstack);
+    }
+    uint64_t r = callGuest(cpu, fn, a->x, a->nx);
+    if (fpResult) *fpResult = cpu->vr[0].d[0];
+    cpu->sp = savedSp;
+    globalUnlock();
+    return r;
+}
+
+uint64_t librarySymbol(struct Library* lib, const char* name);
+
+A64Library* a64_open(Cpu* cpu, const char* path)
+{
+    globalLock();            // constructors run ARM64 code
+    struct Library* lib = loadLibrary(cpu, path);
+    globalUnlock();
+    return lib;
+}
+
+uint64_t a64_library_symbol(A64Library* lib, const char* name) { return lib ? librarySymbol(lib, name) : 0; }
+
 extern volatile uint64_t totalInstructions;
 uint64_t a64_instructions(void) { return totalInstructions; }
 

@@ -7,3 +7,6 @@ strlen("emulator") = 8
 data_value = 4242
 api_main returned 77
 call_ptr through a callback stub = 1234
+a64_open again gives a library: yes, square there: yes
+many_args = 385357.50
+half_float(7) = 3.50

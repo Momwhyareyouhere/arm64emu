@@ -30,5 +30,21 @@ void a64_dump_threads(void);    // print where every emulated thread is (stderr)
 void a64_catch_crashes(void);   // report the ARM64 pc on a crash, then pass it on to the program
 void a64_exports(void (*visit)(const char* name, uint64_t address, void* ctx), void* ctx); // every export
 uint64_t a64_call(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs);
+
+// A call with any arguments the ARM64 calling convention allows: integers and
+// pointers in x0..x7, floating-point values in v0..v7 (raw bits: a float in the
+// low 32 bits, a double in all 64), the rest on the stack (8 bytes each, in
+// argument order). Returns x0; *fpResult (if not NULL) gets v0's low 64 bits.
+typedef struct {
+    uint64_t x[8]; int nx;
+    uint64_t v[8]; int nv;
+    const uint64_t* stack; int nstack;
+} A64Args;
+uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* args, uint64_t* fpResult);
+
+// A loaded library, to look up its own exports (a64_symbol searches all libraries)
+typedef struct Library A64Library;
+A64Library* a64_open(Cpu* cpu, const char* path);            // NULL on failure; loading twice gives the same one
+uint64_t a64_library_symbol(A64Library* lib, const char* name);  // an export of that library only, or 0
 uint64_t a64_callback_stub(int64_t id, const char* name);   // an ARM64 address that calls gocall(id)
 uint64_t a64_native_stub(uint64_t fn, const char* name);    // an ARM64 address that calls native fn

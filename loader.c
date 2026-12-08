@@ -140,6 +140,9 @@ static uint32_t countSymbols(uint64_t base, Elf64_Dyn* dyn)
     return last + 1;
 }
 
+static uint64_t findInLibrary(Library* lib, const char* name);
+uint64_t librarySymbol(Library* lib, const char* name) { return findInLibrary(lib, name); }
+
 // Looks up a symbol the library itself defines (exports)
 static uint64_t findInLibrary(Library* lib, const char* name)
 {

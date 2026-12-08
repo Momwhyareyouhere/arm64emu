@@ -64,6 +64,13 @@ a64_load(cpu, "libfoo.so");
 uint64_t r = a64_call(cpu, a64_symbol("foo"), args, 2);
 ```
 
+`a64_call` passes integers and pointers only. `a64_call_args` passes any
+arguments the ARM64 calling convention allows (floating-point values in
+v0-v7, the rest on the stack) and returns the floating-point result too.
+`a64_open` gives a loaded library, and `a64_library_symbol` looks up that
+library's own exports. Users: [rbxrt](https://github.com/Momwhyareyouhere/rbxrt),
+and [dexvm](https://github.com/Momwhyareyouhere/dexvm) for JNI.
+
 ## Finding problems
 
 | Setting | What it does |

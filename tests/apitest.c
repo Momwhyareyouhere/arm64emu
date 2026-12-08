@@ -50,5 +50,36 @@ int main(int argc, char** argv)
     printf("api_main returned %lu\n", (unsigned long)r);
     uint64_t args[2] = {a64_callback_stub(9, "callback 9"), 234};   // an address handed to ARM64 code
     printf("call_ptr through a callback stub = %lu\n", (unsigned long)a64_call(mainCpu, a64_symbol("call_ptr"), args, 2));
+
+    // a64_call_args: floating-point and stack arguments, floating-point results
+    A64Library* lib = a64_open(mainCpu, argv[1]);
+    printf("a64_open again gives a library: %s, square there: %s\n", lib ? "yes" : "no",
+           a64_library_symbol(lib, "square") == a64_symbol("square") ? "yes" : "no");
+    A64Args a = {0};
+    uint64_t stack[4];
+    for (int i = 0; i < 10; i++) {
+        double d = i + 0.5;
+        uint64_t bits;
+        memcpy(&bits, &d, 8);
+        if (i < 8) { a.x[a.nx++] = (uint64_t)(i + 1); a.v[a.nv++] = bits; }
+        else { stack[a.nstack++] = (uint64_t)(i + 1); stack[a.nstack++] = bits; }   // argument order: a8, d8, a9, d9
+    }
+    a.stack = stack;
+    uint64_t fp;
+    a64_call_args(mainCpu, a64_library_symbol(lib, "many_args"), &a, &fp);
+    double result;
+    memcpy(&result, &fp, 8);
+    printf("many_args = %.2f\n", result);
+    A64Args h = {0};
+    float in = 7.0f;
+    uint32_t inBits;
+    memcpy(&inBits, &in, 4);
+    h.v[0] = inBits;
+    h.nv = 1;
+    a64_call_args(mainCpu, a64_library_symbol(lib, "half_float"), &h, &fp);
+    float out;
+    uint32_t outBits = (uint32_t)fp;
+    memcpy(&out, &outBits, 4);
+    printf("half_float(7) = %.2f\n", out);
     return 0;
 }
