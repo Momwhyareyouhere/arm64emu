@@ -102,10 +102,22 @@ An unknown instruction stops the emulator with its encoding and address.
 
 ## Speed
 
-About 60 times slower than the PC running the same code natively (`make
-bench`: 63 million ARM64 instructions a second). The next steps are a decode
-cache (decoding each instruction once, not every time it runs) and later a
-JIT, which translates ARM64 code into x86-64 code.
+About 30-35 times slower than the PC running the same code natively (`make
+bench`: about 90 million ARM64 instructions a second; the Roblox engine in
+rbxrt runs at about 45 million, with 50 threads taking turns).
+
+How the main loop (`run` in `emu.c`) gets there:
+
+- **Decode cache.** `classify()` finds an instruction's group by checking
+  ~40 bit patterns in order. A table remembers the answer for each address,
+  together with the instruction word; a hit needs the same word, so the answer
+  is right even when code changes.
+- **Threaded dispatch.** Each group's code ends with its own jump to the next
+  instruction (GNU C's labels as values), not one shared `switch`: the
+  processor predicts many jumps much better than one.
+
+Together 1.5 times faster than before. Next: a JIT, which translates ARM64
+code into x86-64 code.
 
 ## License
 

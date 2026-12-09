@@ -283,372 +283,55 @@ void systemCall(Cpu* cpu)
 // Each group below matches a pattern of fixed bits (the "mask" and "value"
 // from the ARM Architecture Reference Manual) and then reads the fields.
 
-static void execute(Cpu* cpu, uint32_t insn)
+// Which group of execute() an instruction belongs to: the checks, in the order
+// that decides (the first that matches). Depends on the instruction word alone,
+// so run() remembers the answer (see the decode cache there).
+enum { GROUP_FPSIMD = 43 };   // everything else: floating point and SIMD (fpsimd.c), or unknown
+static int classify(uint32_t insn)
 {
-    uint64_t next = cpu->pc + 4;
-    int sf = (int)bits(insn, 31, 31);  // in most groups: 1 = 64-bit, 0 = 32-bit
-    int rd = (int)bits(insn, 4, 0);
-    int rn = (int)bits(insn, 9, 5);
-    int rm = (int)bits(insn, 20, 16);
-
-    // ---------------- branches
-    if ((insn & 0x7c000000) == 0x14000000) {                 // b, bl
-        if (insn & 0x80000000) cpu->x[30] = next;            // bl saves the return address
-        next = cpu->pc + (uint64_t)(signExtend(bits(insn, 25, 0), 26) << 2);
-    } else if ((insn & 0xff000010) == 0x54000000) {          // b.cond
-        if (conditionHolds(cpu, (int)bits(insn, 3, 0)))
-            next = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
-    } else if ((insn & 0x7e000000) == 0x34000000) {          // cbz, cbnz
-        uint64_t v = getReg(cpu, rd, 0);
-        if (!sf) v = (uint32_t)v;
-        int nonZero = (int)bits(insn, 24, 24);
-        if ((v != 0) == nonZero) next = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
-    } else if ((insn & 0x7e000000) == 0x36000000) {          // tbz, tbnz
-        int bit = (int)((bits(insn, 31, 31) << 5) | bits(insn, 23, 19));
-        int set = (int)((getReg(cpu, rd, 0) >> bit) & 1);
-        if (set == (int)bits(insn, 24, 24)) next = cpu->pc + (uint64_t)(signExtend(bits(insn, 18, 5), 14) << 2);
-    } else if ((insn & 0xff9ffc1f) == 0xd61f0000) {          // br, blr
-        uint64_t target = getReg(cpu, rn, 0);
-        if (insn & 0x00200000) cpu->x[30] = next;
-        next = target;
-    } else if ((insn & 0xfffffc1f) == 0xd65f0000) {          // ret
-        next = getReg(cpu, rn, 0);
-
-    // ---------------- system
-    } else if ((insn & 0xffe0001f) == 0xd4000001) {          // svc #imm
-        int imm = (int)bits(insn, 20, 5);
-        if (imm == 0) systemCall(cpu);                       // a Linux system call
-        else if (imm == 0xffff) cpu->returned = 1;           // a function started by callGuest() returned
-        else { cpu->pc = next; hostCall(cpu, imm - 1); return; }  // a host function stub (loader.c)
-    } else if ((insn & 0xfffff01f) == 0xd503201f) {          // nop and other hints
-    } else if ((insn & 0xfffff01f) == 0xd503301f) {          // dmb, dsb, isb, clrex: barriers
-    } else if ((insn & 0xffffffe0) == 0xd53bd040) {          // mrs xN, tpidr_el0
-        setReg(cpu, rd, cpu->tpidr, 0, 1);
-    } else if ((insn & 0xffffffe0) == 0xd51bd040) {          // msr tpidr_el0, xN
-        cpu->tpidr = getReg(cpu, rd, 0);
-    } else if ((insn & 0xfffff0ff) == 0xd503305f) {          // clrex: forget an exclusive load (nothing to do)
-    } else if ((insn & 0xffffffe0) == 0xd53b4400) {          // mrs xN, fpcr
-        setReg(cpu, rd, cpu->fpcr, 0, 1);
-    } else if ((insn & 0xffffffe0) == 0xd51b4400) {          // msr fpcr, xN
-        cpu->fpcr = (uint32_t)getReg(cpu, rd, 0);
-    } else if ((insn & 0xffffffe0) == 0xd53b4420) {          // mrs xN, fpsr
-        setReg(cpu, rd, cpu->fpsr, 0, 1);
-    } else if ((insn & 0xffffffe0) == 0xd51b4420) {          // msr fpsr, xN
-        cpu->fpsr = (uint32_t)getReg(cpu, rd, 0);
-    } else if ((insn & 0xffffffe0) == 0xd53b00e0) {          // mrs xN, dczid_el0 (cache line info)
-        setReg(cpu, rd, 0x10, 0, 1);                         // "dc zva not allowed": libraries then avoid it
-    } else if ((insn & 0xffffffe0) == 0xd53be040) {          // mrs xN, cntvct_el0 (a timer)
-        setReg(cpu, rd, cpu->executed, 0, 1);
-    } else if ((insn & 0xffffffe0) == 0xd53be000) {          // mrs xN, cntfrq_el0 (timer frequency)
-        setReg(cpu, rd, 1000000000, 0, 1);
-    } else if ((insn & 0xffffffe0) == 0xd5380000) {          // mrs xN, midr_el1 (which CPU this is)
-        setReg(cpu, rd, 0x410fd034, 0, 1);                   // an ARM Cortex-A53
-
-    // ---------------- addresses
-    } else if ((insn & 0x1f000000) == 0x10000000) {          // adr, adrp
-        int64_t imm = signExtend((bits(insn, 23, 5) << 2) | bits(insn, 30, 29), 21);
-        if (insn & 0x80000000)
-            setReg(cpu, rd, (cpu->pc & ~0xfffull) + (uint64_t)(imm << 12), 0, 1);
-        else
-            setReg(cpu, rd, cpu->pc + (uint64_t)imm, 0, 1);
-
-    // ---------------- arithmetic with an immediate number
-    } else if ((insn & 0x1f000000) == 0x11000000) {          // add, adds, sub, subs (cmp, cmn, mov sp)
-        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
-        uint64_t imm = bits(insn, 21, 10) << (bits(insn, 22, 22) ? 12 : 0);
-        uint64_t a = getReg(cpu, rn, 1);
-        uint64_t r = sub ? addWithFlags(cpu, a, ~imm, 1, sf, setFlags) : addWithFlags(cpu, a, imm, 0, sf, setFlags);
-        setReg(cpu, rd, r, !setFlags, sf);
-    } else if ((insn & 0x1f800000) == 0x12000000) {          // and, orr, eor, ands with a bitmask
-        uint64_t wmask, tmask;
-        if (!decodeBitMasks((int)bits(insn, 22, 22), (int)bits(insn, 15, 10), (int)bits(insn, 21, 16), sf, &wmask, &tmask))
-            fail(cpu, "bad bitmask in", insn);
-        uint64_t a = getReg(cpu, rn, 0), r;
-        int opc = (int)bits(insn, 30, 29);
-        switch (opc) {
-        case 0: r = a & wmask; break;
-        case 1: r = a | wmask; break;
-        case 2: r = a ^ wmask; break;
-        default: r = a & wmask; setLogicFlags(cpu, r, sf); break;
-        }
-        setReg(cpu, rd, r, opc != 3, sf);
-    } else if ((insn & 0x1f800000) == 0x12800000) {          // movn, movz, movk
-        int opc = (int)bits(insn, 30, 29), shift = (int)bits(insn, 22, 21) * 16;
-        uint64_t imm = (uint64_t)bits(insn, 20, 5) << shift;
-        if (opc == 0) setReg(cpu, rd, ~imm, 0, sf);
-        else if (opc == 2) setReg(cpu, rd, imm, 0, sf);
-        else if (opc == 3) setReg(cpu, rd, (getReg(cpu, rd, 0) & ~(0xffffull << shift)) | imm, 0, sf);
-        else fail(cpu, "unknown move-wide", insn);
-    } else if ((insn & 0x1f800000) == 0x13000000) {          // sbfm, bfm, ubfm (lsl, lsr, asr, sxtw, ubfx...)
-        uint64_t wmask, tmask;
-        int immr = (int)bits(insn, 21, 16), imms = (int)bits(insn, 15, 10), width = sf ? 64 : 32;
-        if (!decodeBitMasks((int)bits(insn, 22, 22), imms, immr, sf, &wmask, &tmask))
-            fail(cpu, "bad bitfield in", insn);
-        uint64_t src = getReg(cpu, rn, 0), dst = getReg(cpu, rd, 0);
-        uint64_t rotated = rotateRight(src, immr, width), r;
-        switch (bits(insn, 30, 29)) {
-        case 0: {  // sbfm: copies the sign bit into the upper bits
-            uint64_t top = ((src >> imms) & 1) ? ~0ull : 0;
-            r = (top & ~tmask) | (rotated & wmask & tmask);
-            break;
-        }
-        case 1: {  // bfm: inserts bits, keeping the rest of the destination
-            uint64_t bottom = (dst & ~wmask) | (rotated & wmask);
-            r = (dst & ~tmask) | (bottom & tmask);
-            break;
-        }
-        case 2: r = rotated & wmask & tmask; break;  // ubfm
-        default: fail(cpu, "unknown bitfield", insn); return;
-        }
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x7fa00000) == 0x13800000) {          // extr (ror with an immediate)
-        int lsb = (int)bits(insn, 15, 10), width = sf ? 64 : 32;
-        uint64_t hi = getReg(cpu, rn, 0), lo = getReg(cpu, rm, 0);
-        if (!sf) { hi = (uint32_t)hi; lo = (uint32_t)lo; }
-        uint64_t r = lsb == 0 ? lo : (lo >> lsb) | (hi << (width - lsb));
-        setReg(cpu, rd, r, 0, sf);
-
-    // ---------------- arithmetic with registers
-    } else if ((insn & 0x1f000000) == 0x0a000000) {          // and, bic, orr, orn, eor, eon, ands, bics (mov, mvn, tst)
-        uint64_t b = shiftValue(getReg(cpu, rm, 0), (int)bits(insn, 23, 22), (int)bits(insn, 15, 10), sf);
-        if (insn & 0x00200000) b = ~b;
-        uint64_t a = getReg(cpu, rn, 0), r;
-        int opc = (int)bits(insn, 30, 29);
-        switch (opc) {
-        case 0: r = a & b; break;
-        case 1: r = a | b; break;
-        case 2: r = a ^ b; break;
-        default: r = a & b; setLogicFlags(cpu, r, sf); break;
-        }
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x1f200000) == 0x0b000000) {          // add, adds, sub, subs with a shifted register (neg, cmp)
-        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
-        uint64_t b = shiftValue(getReg(cpu, rm, 0), (int)bits(insn, 23, 22), (int)bits(insn, 15, 10), sf);
-        uint64_t a = getReg(cpu, rn, 0);
-        uint64_t r = sub ? addWithFlags(cpu, a, ~b, 1, sf, setFlags) : addWithFlags(cpu, a, b, 0, sf, setFlags);
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x1f200000) == 0x0b200000) {          // add, sub with an extended register (uses sp)
-        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
-        uint64_t b = extendValue(getReg(cpu, rm, 0), (int)bits(insn, 15, 13), (int)bits(insn, 12, 10));
-        uint64_t a = getReg(cpu, rn, 1);
-        uint64_t r = sub ? addWithFlags(cpu, a, ~b, 1, sf, setFlags) : addWithFlags(cpu, a, b, 0, sf, setFlags);
-        setReg(cpu, rd, r, !setFlags, sf);
-    } else if ((insn & 0x1fe00000) == 0x1a000000) {          // adc, adcs, sbc, sbcs
-        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
-        uint64_t b = getReg(cpu, rm, 0);
-        uint64_t r = addWithFlags(cpu, getReg(cpu, rn, 0), sub ? ~b : b, cpu->c, sf, setFlags);
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x1fe00000) == 0x1a800000) {          // csel, csinc, csinv, csneg (cset, cinc, cneg)
-        uint64_t r;
-        if (conditionHolds(cpu, (int)bits(insn, 15, 12))) {
-            r = getReg(cpu, rn, 0);
-        } else {
-            r = getReg(cpu, rm, 0);
-            int inv = (int)bits(insn, 30, 30), inc = (int)bits(insn, 10, 10);
-            if (inv) r = ~r;
-            if (inc) r += 1;
-        }
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x1fe00010) == 0x1a400000) {          // ccmn, ccmp (register or immediate)
-        if (conditionHolds(cpu, (int)bits(insn, 15, 12))) {
-            uint64_t b = bits(insn, 11, 11) ? bits(insn, 20, 16) : getReg(cpu, rm, 0);
-            uint64_t a = getReg(cpu, rn, 0);
-            if (bits(insn, 30, 30)) addWithFlags(cpu, a, ~b, 1, sf, 1);
-            else addWithFlags(cpu, a, b, 0, sf, 1);
-        } else {
-            int nzcv = (int)bits(insn, 3, 0);
-            cpu->n = (nzcv >> 3) & 1; cpu->z = (nzcv >> 2) & 1; cpu->c = (nzcv >> 1) & 1; cpu->v = nzcv & 1;
-        }
-    } else if ((insn & 0x5fe00000) == 0x1ac00000) {          // udiv, sdiv, lslv, lsrv, asrv, rorv
-        uint64_t a = getReg(cpu, rn, 0), b = getReg(cpu, rm, 0), r;
-        int width = sf ? 64 : 32;
-        if (!sf) { a = (uint32_t)a; b = (uint32_t)b; }
-        switch (bits(insn, 15, 10)) {
-        case 2: r = b ? a / b : 0; break;  // dividing by zero gives 0 on ARM64, no crash
-        case 3:
-            if (b == 0) r = 0;
-            else if (sf) r = ((int64_t)a == INT64_MIN && (int64_t)b == -1) ? a : (uint64_t)((int64_t)a / (int64_t)b);
-            else r = ((int32_t)a == INT32_MIN && (int32_t)b == -1) ? a : (uint32_t)((int32_t)a / (int32_t)b);
-            break;
-        case 8: r = shiftValue(a, 0, (int)(b % (uint64_t)width), sf); break;
-        case 9: r = shiftValue(a, 1, (int)(b % (uint64_t)width), sf); break;
-        case 10: r = shiftValue(a, 2, (int)(b % (uint64_t)width), sf); break;
-        case 11: r = shiftValue(a, 3, (int)(b % (uint64_t)width), sf); break;
-        default: fail(cpu, "unknown 2-source instruction", insn); return;
-        }
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x5fe00000) == 0x5ac00000) {          // rbit, rev16, rev32, rev, clz, cls
-        uint64_t a = getReg(cpu, rn, 0), r = 0;
-        int width = sf ? 64 : 32;
-        if (!sf) a = (uint32_t)a;
-        switch (bits(insn, 15, 10)) {
-        case 0: for (int i = 0; i < width; i++) if (a & (1ull << i)) r |= 1ull << (width - 1 - i); break;
-        case 1: for (int i = 0; i < width; i += 16) r |= (uint64_t)__builtin_bswap16((uint16_t)(a >> i)) << i; break;
-        case 2:
-            if (sf) r = ((uint64_t)__builtin_bswap32((uint32_t)a)) | ((uint64_t)__builtin_bswap32((uint32_t)(a >> 32)) << 32);
-            else r = __builtin_bswap32((uint32_t)a);
-            break;
-        case 3: r = __builtin_bswap64(a); break;
-        case 4: r = a == 0 ? (uint64_t)width : (uint64_t)(sf ? __builtin_clzll(a) : __builtin_clz((uint32_t)a)); break;
-        case 5: {
-            uint64_t s = sf ? (uint64_t)((int64_t)a >> 63) : (uint64_t)((int32_t)a >> 31);
-            uint64_t t = (a ^ s) & (sf ? ~0ull : 0xffffffffull);
-            r = t == 0 ? (uint64_t)(width - 1) : (uint64_t)((sf ? __builtin_clzll(t) : __builtin_clz((uint32_t)t)) - 1);
-            break;
-        }
-        default: fail(cpu, "unknown 1-source instruction", insn); return;
-        }
-        setReg(cpu, rd, r, 0, sf);
-    } else if ((insn & 0x1f000000) == 0x1b000000) {          // madd, msub, smaddl, umaddl, smulh, umulh (mul, mneg)
-        int op31 = (int)bits(insn, 23, 21), o0 = (int)bits(insn, 15, 15), ra = (int)bits(insn, 14, 10);
-        uint64_t a = getReg(cpu, rn, 0), b = getReg(cpu, rm, 0), acc = getReg(cpu, ra, 0), r;
-        switch (op31) {
-        case 0: r = o0 ? acc - a * b : acc + a * b; break;
-        case 1: { int64_t p = (int64_t)(int32_t)a * (int32_t)b; r = o0 ? acc - (uint64_t)p : acc + (uint64_t)p; break; }
-        case 5: { uint64_t p = (uint64_t)(uint32_t)a * (uint32_t)b; r = o0 ? acc - p : acc + p; break; }
-        case 2: r = (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); break;
-        case 6: r = (uint64_t)(((unsigned __int128)a * b) >> 64); break;
-        default: fail(cpu, "unknown multiply", insn); return;
-        }
-        setReg(cpu, rd, r, 0, sf);
-
-
-    // ---------------- atomic instructions (for threads)
-    //
-    // The emulator runs one thread, so nothing can come between a load and a
-    // store: "exclusive" stores always succeed and the read-modify-write
-    // instructions are just a load, an operation and a store.
-    } else if ((insn & 0x3f000000) == 0x08000000) {          // ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
-        int size = (int)bits(insn, 31, 30), isLoad = (int)bits(insn, 22, 22);
-        int o2 = (int)bits(insn, 23, 23), o1 = (int)bits(insn, 21, 21);
-        int rs = (int)bits(insn, 20, 16), rt2 = (int)bits(insn, 14, 10);
-        uint64_t addr = getReg(cpu, rn, 1);
-        int bytes = 1 << size;
-        if (o2 == 1 && o1 == 1) {                            // cas, casa, casl, casal: compare and swap
-            uint64_t mask = bytes == 8 ? ~0ull : (1ull << (8 * bytes)) - 1;
-            uint64_t old = load(addr, bytes);
-            if (old == (getReg(cpu, rs, 0) & mask)) store(addr, getReg(cpu, rd, 0), bytes);
-            setReg(cpu, rs, old, 0, size == 3);
-        } else if (o2 == 0 && o1 == 1 && size < 2) {         // casp(a)(l): compare and swap a pair
-            // size 0: two 32-bit words, 1: two 64-bit words. Compares memory with
-            // rs:rs+1; if equal, stores rt:rt+1 (here rd = rt). rs:rs+1 get the old values.
-            if (rt2 != 31 || (rs & 1) || (rd & 1)) fail(cpu, "unknown instruction", insn);
-            int each = size ? 8 : 4;
-            uint64_t mask = each == 8 ? ~0ull : 0xffffffffull;
-            uint64_t old1 = load(addr, each), old2 = load(addr + (uint64_t)each, each);
-            if (old1 == (getReg(cpu, rs, 0) & mask) && old2 == (getReg(cpu, rs + 1, 0) & mask)) {
-                store(addr, getReg(cpu, rd, 0), each);
-                store(addr + (uint64_t)each, getReg(cpu, rd + 1, 0), each);
-            }
-            setReg(cpu, rs, old1, 0, size == 1);
-            setReg(cpu, rs + 1, old2, 0, size == 1);
-        } else if (o2 == 0 && o1 == 1 && size >= 2) {        // ldxp/stxp/ldaxp/stlxp: pairs
-            int each = size == 3 ? 8 : 4;
-            if (isLoad) {
-                setReg(cpu, rd, load(addr, each), 0, 1);
-                setReg(cpu, rt2, load(addr + (uint64_t)each, each), 0, 1);
-                cpu->exclusiveStamp = lockHandovers + 1;
-            } else {
-                int ok = cpu->exclusiveStamp == lockHandovers + 1;
-                if (ok) {
-                    store(addr, getReg(cpu, rd, 0), each);
-                    store(addr + (uint64_t)each, getReg(cpu, rt2, 0), each);
-                }
-                setReg(cpu, rs, ok ? 0 : 1, 0, 0);           // 0 = the store succeeded
-                cpu->exclusiveStamp = 0;
-            }
-        } else if (o1 == 0) {                                // single register: exclusive or acquire/release
-            // An exclusive store (stxr) only succeeds if no other thread ran since
-            // the exclusive load (ldxr); otherwise it reports 1 and the code retries.
-            if (isLoad) {
-                setReg(cpu, rd, load(addr, bytes), 0, 1);
-                if (o2 == 0) cpu->exclusiveStamp = lockHandovers + 1;
-            } else if (o2 == 0) {
-                int ok = cpu->exclusiveStamp == lockHandovers + 1;
-                if (ok) store(addr, getReg(cpu, rd, 0), bytes);
-                setReg(cpu, rs, ok ? 0 : 1, 0, 0);
-                cpu->exclusiveStamp = 0;
-            } else {
-                store(addr, getReg(cpu, rd, 0), bytes);
-            }
-        } else {
-            fail(cpu, "unknown exclusive instruction", insn);
-        }
-    } else if ((insn & 0x3f200c00) == 0x38200000 && !(insn & 0x04000000) && (!(insn & 0x8000) || !(insn & 0x7000))) {
-        // ldadd, ldclr, ldeor, ldset, ldsmax, ldsmin, ldumax, ldumin, swp (the "LSE" atomics)
-        int size = (int)bits(insn, 31, 30), opc = (int)bits(insn, 14, 12), isSwap = (int)bits(insn, 15, 15);
-        int rs = (int)bits(insn, 20, 16), bytes = 1 << size, width = 8 * bytes;
-        uint64_t addr = getReg(cpu, rn, 1);
-        uint64_t mask = bytes == 8 ? ~0ull : (1ull << width) - 1;
-        uint64_t old = load(addr, bytes), val = getReg(cpu, rs, 0) & mask, r;
-        if (isSwap) {
-            r = val;
-        } else {
-            int64_t so = signExtend(old, width), sv = signExtend(val, width);
-            switch (opc) {
-            case 0: r = old + val; break;                    // add
-            case 1: r = old & ~val; break;                   // clear bits
-            case 2: r = old ^ val; break;                    // exclusive or
-            case 3: r = old | val; break;                    // set bits
-            case 4: r = so > sv ? old : val; break;          // signed maximum
-            case 5: r = so < sv ? old : val; break;          // signed minimum
-            case 6: r = old > val ? old : val; break;        // unsigned maximum
-            default: r = old < val ? old : val; break;       // unsigned minimum
-            }
-        }
-        store(addr, r, bytes);
-        setReg(cpu, rd, old, 0, size == 3);                  // rd gets the old value (st* forms use xzr)
-    // ---------------- loads and stores
-    } else if ((insn & 0x3b000000) == 0x39000000) {          // ldr/str with an unsigned offset
-        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; return; }
-        int size = (int)bits(insn, 31, 30);
-        uint64_t addr = getReg(cpu, rn, 1) + ((uint64_t)bits(insn, 21, 10) << size);
-        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, addr);
-    } else if ((insn & 0x3b200000) == 0x38000000) {          // ldur/stur, and pre- and post-indexed ldr/str
-        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; return; }
-        int size = (int)bits(insn, 31, 30), mode = (int)bits(insn, 11, 10);
-        int64_t offset = signExtend(bits(insn, 20, 12), 9);
-        uint64_t base = getReg(cpu, rn, 1);
-        uint64_t addr = mode == 1 ? base : base + (uint64_t)offset;   // post-index uses the old address
-        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, addr);
-        if (mode == 1 || mode == 3) setReg(cpu, rn, base + (uint64_t)offset, 1, 1);  // write the new base back
-    } else if ((insn & 0x3b200c00) == 0x38200800) {          // ldr/str with a register offset
-        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; return; }
-        int size = (int)bits(insn, 31, 30);
-        uint64_t offset = extendValue(getReg(cpu, rm, 0), (int)bits(insn, 15, 13), bits(insn, 12, 12) ? size : 0);
-        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, getReg(cpu, rn, 1) + offset);
-    } else if ((insn & 0x3b000000) == 0x18000000) {          // ldr from a literal (pc-relative)
-        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; return; }
-        uint64_t addr = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
-        int opc = (int)bits(insn, 31, 30);
-        if (opc == 0) loadStore(cpu, 2, 1, rd, addr);
-        else if (opc == 1) loadStore(cpu, 3, 1, rd, addr);
-        else if (opc == 2) loadStore(cpu, 2, 2, rd, addr);
-    } else if ((insn & 0x3a000000) == 0x28000000) {          // ldp/stp: two registers at once
-        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; return; }
-        int opc = (int)bits(insn, 31, 30), mode = (int)bits(insn, 24, 23), isLoad = (int)bits(insn, 22, 22);
-        int rt2 = (int)bits(insn, 14, 10);
-        int size = opc == 2 ? 3 : 2;
-        int64_t offset = signExtend(bits(insn, 21, 15), 7) << size;
-        uint64_t base = getReg(cpu, rn, 1);
-        uint64_t addr = mode == 1 ? base : base + (uint64_t)offset;
-        int loadKind = opc == 1 ? 2 : 1;   // ldpsw sign-extends
-        if (isLoad) {
-            uint64_t a = load(addr, 1 << size), b = load(addr + (1u << size), 1 << size);
-            if (loadKind == 2) { a = (uint64_t)signExtend(a, 32); b = (uint64_t)signExtend(b, 32); }
-            setReg(cpu, rd, a, 0, 1);
-            setReg(cpu, rt2, b, 0, 1);
-        } else {
-            store(addr, getReg(cpu, rd, 0), 1 << size);
-            store(addr + (1u << size), getReg(cpu, rt2, 0), 1 << size);
-        }
-        if (mode == 1 || mode == 3) setReg(cpu, rn, base + (uint64_t)offset, 1, 1);
-    } else if (executeFpSimd(cpu, insn)) {                   // floating point and SIMD (fpsimd.c)
-    } else {
-        fail(cpu, "unknown instruction", insn);
-    }
-
-    cpu->pc = next;
+    if ((insn & 0x7c000000) == 0x14000000) return 1;   // b, bl
+    if ((insn & 0xff000010) == 0x54000000) return 2;   // b.cond
+    if ((insn & 0x7e000000) == 0x34000000) return 3;   // cbz, cbnz
+    if ((insn & 0x7e000000) == 0x36000000) return 4;   // tbz, tbnz
+    if ((insn & 0xff9ffc1f) == 0xd61f0000) return 5;   // br, blr
+    if ((insn & 0xfffffc1f) == 0xd65f0000) return 6;   // ret
+    if ((insn & 0xffe0001f) == 0xd4000001) return 7;   // svc #imm
+    if ((insn & 0xfffff01f) == 0xd503201f) return 8;   // nop and other hints
+    if ((insn & 0xfffff01f) == 0xd503301f) return 9;   // dmb, dsb, isb, clrex: barriers
+    if ((insn & 0xffffffe0) == 0xd53bd040) return 10;   // mrs xN, tpidr_el0
+    if ((insn & 0xffffffe0) == 0xd51bd040) return 11;   // msr tpidr_el0, xN
+    if ((insn & 0xfffff0ff) == 0xd503305f) return 12;   // clrex: forget an exclusive load (nothing to do)
+    if ((insn & 0xffffffe0) == 0xd53b4400) return 13;   // mrs xN, fpcr
+    if ((insn & 0xffffffe0) == 0xd51b4400) return 14;   // msr fpcr, xN
+    if ((insn & 0xffffffe0) == 0xd53b4420) return 15;   // mrs xN, fpsr
+    if ((insn & 0xffffffe0) == 0xd51b4420) return 16;   // msr fpsr, xN
+    if ((insn & 0xffffffe0) == 0xd53b00e0) return 17;   // mrs xN, dczid_el0 (cache line info)
+    if ((insn & 0xffffffe0) == 0xd53be040) return 18;   // mrs xN, cntvct_el0 (a timer)
+    if ((insn & 0xffffffe0) == 0xd53be000) return 19;   // mrs xN, cntfrq_el0 (timer frequency)
+    if ((insn & 0xffffffe0) == 0xd5380000) return 20;   // mrs xN, midr_el1 (which CPU this is)
+    if ((insn & 0x1f000000) == 0x10000000) return 21;   // adr, adrp
+    if ((insn & 0x1f000000) == 0x11000000) return 22;   // add, adds, sub, subs (cmp, cmn, mov sp)
+    if ((insn & 0x1f800000) == 0x12000000) return 23;   // and, orr, eor, ands with a bitmask
+    if ((insn & 0x1f800000) == 0x12800000) return 24;   // movn, movz, movk
+    if ((insn & 0x1f800000) == 0x13000000) return 25;   // sbfm, bfm, ubfm (lsl, lsr, asr, sxtw, ubfx...)
+    if ((insn & 0x7fa00000) == 0x13800000) return 26;   // extr (ror with an immediate)
+    if ((insn & 0x1f000000) == 0x0a000000) return 27;   // and, bic, orr, orn, eor, eon, ands, bics (mov, mvn, tst)
+    if ((insn & 0x1f200000) == 0x0b000000) return 28;   // add, adds, sub, subs with a shifted register (neg, cmp)
+    if ((insn & 0x1f200000) == 0x0b200000) return 29;   // add, sub with an extended register (uses sp)
+    if ((insn & 0x1fe00000) == 0x1a000000) return 30;   // adc, adcs, sbc, sbcs
+    if ((insn & 0x1fe00000) == 0x1a800000) return 31;   // csel, csinc, csinv, csneg (cset, cinc, cneg)
+    if ((insn & 0x1fe00010) == 0x1a400000) return 32;   // ccmn, ccmp (register or immediate)
+    if ((insn & 0x5fe00000) == 0x1ac00000) return 33;   // udiv, sdiv, lslv, lsrv, asrv, rorv
+    if ((insn & 0x5fe00000) == 0x5ac00000) return 34;   // rbit, rev16, rev32, rev, clz, cls
+    if ((insn & 0x1f000000) == 0x1b000000) return 35;   // madd, msub, smaddl, umaddl, smulh, umulh (mul, mneg)
+    if ((insn & 0x3f000000) == 0x08000000) return 36;   // ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
+    if ((insn & 0x3f200c00) == 0x38200000 && !(insn & 0x04000000) && (!(insn & 0x8000) || !(insn & 0x7000))) return 37;
+    if ((insn & 0x3b000000) == 0x39000000) return 38;   // ldr/str with an unsigned offset
+    if ((insn & 0x3b200000) == 0x38000000) return 39;   // ldur/stur, and pre- and post-indexed ldr/str
+    if ((insn & 0x3b200c00) == 0x38200800) return 40;   // ldr/str with a register offset
+    if ((insn & 0x3b000000) == 0x18000000) return 41;   // ldr from a literal (pc-relative)
+    if ((insn & 0x3a000000) == 0x28000000) return 42;   // ldp/stp: two registers at once
+    return GROUP_FPSIMD;
 }
 
 // The registers of the thread running ARM64 code right now (only one runs at a
@@ -832,23 +515,527 @@ void a64_catch_crashes(void)
 // All threads together, counted in steps of 4096 (for speed reports)
 volatile uint64_t totalInstructions;
 
-// Runs instructions until a function started by callGuest() returns
+// The decode cache: for each address (its low bits), the instruction word last
+// seen there and its group. A hit needs the same word, so the answer is always
+// right: classify() depends on the word alone, and code that changes or a
+// library loaded elsewhere simply misses. Shared by all threads (only one runs
+// at a time, see threads.c).
+#define DECODE_CACHE_BITS 16
+typedef struct { uint32_t insn; uint32_t group; } DecodeEntry;
+static DecodeEntry decodeCache[1 << DECODE_CACHE_BITS];   // 512 KB
+static int decodeCacheReady;
+
+static inline int decode(uint64_t pc, uint32_t insn)
+{
+    DecodeEntry* e = &decodeCache[(pc >> 2) & ((1 << DECODE_CACHE_BITS) - 1)];
+    if (e->insn != insn) {
+        e->insn = insn;
+        e->group = (uint32_t)classify(insn);
+    }
+    return (int)e->group;
+}
+
+// Every 4096 instructions: the count, other threads' turn, the profiler
+static __attribute__((noinline)) void everyTurn(Cpu* cpu)
+{
+    totalInstructions += 4096;                   // (only one thread runs at a time: no atomics needed)
+    if (threadsWaiting) globalYield();
+    if (profileEnabled()) profileSample(cpu);
+}
+
+// Runs instructions until a function started by callGuest() returns.
+//
+// 1. fetch the instruction, 2. find its group (decode, cached), 3. jump to the
+// group's code, which executes it. Each group ends with its own copy of that
+// jump (NEXT / DONE below) instead of all sharing one switch: the processor
+// predicts many jumps much better than one ("threaded" dispatch, a GNU C
+// extension: labels as values).
 static void run(Cpu* cpu)
 {
-    uint32_t sinceTurn = 0;
-    while (!cpu->returned) {
-        if (++sinceTurn >= 4096) {                   // other threads waiting? Give them a turn
-            sinceTurn = 0;
-            totalInstructions += 4096;               // (only one thread runs at a time: no atomics needed)
-            if (threadsWaiting) globalYield();
-            if (profileEnabled()) profileSample(cpu);
-        }
-        runningCpu = cpu;
-        uint32_t insn = (uint32_t)load(cpu->pc, 4);  // 2. fetch
-        if (trace) fprintf(stderr, "%#10lx: %08x\n", (unsigned long)cpu->pc, insn);
-        execute(cpu, insn);                          // 3. decode + 4. execute
-        cpu->executed++;
+    static void* const groups[GROUP_FPSIMD + 1] = {
+        [1] = &&g1, [2] = &&g2, [3] = &&g3, [4] = &&g4, [5] = &&g5, [6] = &&g6, [7] = &&g7, [8] = &&g8,
+        [9] = &&g9, [10] = &&g10, [11] = &&g11, [12] = &&g12, [13] = &&g13, [14] = &&g14, [15] = &&g15,
+        [16] = &&g16, [17] = &&g17, [18] = &&g18, [19] = &&g19, [20] = &&g20, [21] = &&g21, [22] = &&g22,
+        [23] = &&g23, [24] = &&g24, [25] = &&g25, [26] = &&g26, [27] = &&g27, [28] = &&g28, [29] = &&g29,
+        [30] = &&g30, [31] = &&g31, [32] = &&g32, [33] = &&g33, [34] = &&g34, [35] = &&g35, [36] = &&g36,
+        [37] = &&g37, [38] = &&g38, [39] = &&g39, [40] = &&g40, [41] = &&g41, [42] = &&g42,
+        [GROUP_FPSIMD] = &&gFpSimd
+    };
+    if (!decodeCacheReady) {                         // empty entries hold word 0: give them its group
+        int g = classify(0);
+        for (int i = 0; i < (1 << DECODE_CACHE_BITS); i++) decodeCache[i] = (DecodeEntry){0, (uint32_t)g};
+        decodeCacheReady = 1;
     }
+    uint32_t sinceTurn = 0, insn;
+    uint64_t next;
+    int sf, rd, rn, rm;
+
+// Fetches the instruction at pc and jumps to its group
+#define DISPATCH() do {                                                                \
+        if (cpu->returned) goto finished;                                              \
+        if (++sinceTurn >= 4096) { sinceTurn = 0; everyTurn(cpu); }                    \
+        runningCpu = cpu;                                                              \
+        insn = (uint32_t)load(cpu->pc, 4);                                             \
+        if (trace) fprintf(stderr, "%#10lx: %08x\n", (unsigned long)cpu->pc, insn);    \
+        next = cpu->pc + 4;                                                            \
+        sf = (int)bits(insn, 31, 31);  /* in most groups: 1 = 64-bit, 0 = 32-bit */    \
+        rd = (int)bits(insn, 4, 0);                                                    \
+        rn = (int)bits(insn, 9, 5);                                                    \
+        rm = (int)bits(insn, 20, 16);                                                  \
+        goto *groups[decode(cpu->pc, insn)];                                           \
+    } while (0)
+// The instruction is done (and has set pc itself): on to the next
+#define DONE() do { cpu->executed++; DISPATCH(); } while (0)
+// The instruction is done: pc moves on to next (the following one, or a branch target)
+#define NEXT() do { cpu->pc = next; DONE(); } while (0)
+
+    DISPATCH();
+
+    // ---------------- branches
+    g1: {   // b, bl
+        if (insn & 0x80000000) cpu->x[30] = next;            // bl saves the return address
+        next = cpu->pc + (uint64_t)(signExtend(bits(insn, 25, 0), 26) << 2);
+        NEXT();
+    }
+    g2: {   // b.cond
+        if (conditionHolds(cpu, (int)bits(insn, 3, 0)))
+            next = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
+        NEXT();
+    }
+    g3: {   // cbz, cbnz
+        uint64_t v = getReg(cpu, rd, 0);
+        if (!sf) v = (uint32_t)v;
+        int nonZero = (int)bits(insn, 24, 24);
+        if ((v != 0) == nonZero) next = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
+        NEXT();
+    }
+    g4: {   // tbz, tbnz
+        int bit = (int)((bits(insn, 31, 31) << 5) | bits(insn, 23, 19));
+        int set = (int)((getReg(cpu, rd, 0) >> bit) & 1);
+        if (set == (int)bits(insn, 24, 24)) next = cpu->pc + (uint64_t)(signExtend(bits(insn, 18, 5), 14) << 2);
+        NEXT();
+    }
+    g5: {   // br, blr
+        uint64_t target = getReg(cpu, rn, 0);
+        if (insn & 0x00200000) cpu->x[30] = next;
+        next = target;
+        NEXT();
+    }
+    g6: {   // ret
+        next = getReg(cpu, rn, 0);
+
+        NEXT();
+    }
+    // ---------------- system
+    g7: {   // svc #imm
+        int imm = (int)bits(insn, 20, 5);
+        if (imm == 0) systemCall(cpu);                       // a Linux system call
+        else if (imm == 0xffff) cpu->returned = 1;           // a function started by callGuest() returned
+        else { cpu->pc = next; hostCall(cpu, imm - 1); DONE(); }  // a host function stub (loader.c)
+        NEXT();
+    }
+    g8: {   // nop and other hints
+        NEXT();
+    }
+    g9: {   // dmb, dsb, isb, clrex: barriers
+        NEXT();
+    }
+    g10: {   // mrs xN, tpidr_el0
+        setReg(cpu, rd, cpu->tpidr, 0, 1);
+        NEXT();
+    }
+    g11: {   // msr tpidr_el0, xN
+        cpu->tpidr = getReg(cpu, rd, 0);
+        NEXT();
+    }
+    g12: {   // clrex: forget an exclusive load (nothing to do)
+        NEXT();
+    }
+    g13: {   // mrs xN, fpcr
+        setReg(cpu, rd, cpu->fpcr, 0, 1);
+        NEXT();
+    }
+    g14: {   // msr fpcr, xN
+        cpu->fpcr = (uint32_t)getReg(cpu, rd, 0);
+        NEXT();
+    }
+    g15: {   // mrs xN, fpsr
+        setReg(cpu, rd, cpu->fpsr, 0, 1);
+        NEXT();
+    }
+    g16: {   // msr fpsr, xN
+        cpu->fpsr = (uint32_t)getReg(cpu, rd, 0);
+        NEXT();
+    }
+    g17: {   // mrs xN, dczid_el0 (cache line info)
+        setReg(cpu, rd, 0x10, 0, 1);                         // "dc zva not allowed": libraries then avoid it
+        NEXT();
+    }
+    g18: {   // mrs xN, cntvct_el0 (a timer)
+        setReg(cpu, rd, cpu->executed, 0, 1);
+        NEXT();
+    }
+    g19: {   // mrs xN, cntfrq_el0 (timer frequency)
+        setReg(cpu, rd, 1000000000, 0, 1);
+        NEXT();
+    }
+    g20: {   // mrs xN, midr_el1 (which CPU this is)
+        setReg(cpu, rd, 0x410fd034, 0, 1);                   // an ARM Cortex-A53
+
+        NEXT();
+    }
+    // ---------------- addresses
+    g21: {   // adr, adrp
+        int64_t imm = signExtend((bits(insn, 23, 5) << 2) | bits(insn, 30, 29), 21);
+        if (insn & 0x80000000)
+            setReg(cpu, rd, (cpu->pc & ~0xfffull) + (uint64_t)(imm << 12), 0, 1);
+        else
+            setReg(cpu, rd, cpu->pc + (uint64_t)imm, 0, 1);
+
+        NEXT();
+    }
+    // ---------------- arithmetic with an immediate number
+    g22: {   // add, adds, sub, subs (cmp, cmn, mov sp)
+        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
+        uint64_t imm = bits(insn, 21, 10) << (bits(insn, 22, 22) ? 12 : 0);
+        uint64_t a = getReg(cpu, rn, 1);
+        uint64_t r = sub ? addWithFlags(cpu, a, ~imm, 1, sf, setFlags) : addWithFlags(cpu, a, imm, 0, sf, setFlags);
+        setReg(cpu, rd, r, !setFlags, sf);
+        NEXT();
+    }
+    g23: {   // and, orr, eor, ands with a bitmask
+        uint64_t wmask, tmask;
+        if (!decodeBitMasks((int)bits(insn, 22, 22), (int)bits(insn, 15, 10), (int)bits(insn, 21, 16), sf, &wmask, &tmask))
+            fail(cpu, "bad bitmask in", insn);
+        uint64_t a = getReg(cpu, rn, 0), r;
+        int opc = (int)bits(insn, 30, 29);
+        switch (opc) {
+        case 0: r = a & wmask; break;
+        case 1: r = a | wmask; break;
+        case 2: r = a ^ wmask; break;
+        default: r = a & wmask; setLogicFlags(cpu, r, sf); break;
+        }
+        setReg(cpu, rd, r, opc != 3, sf);
+        NEXT();
+    }
+    g24: {   // movn, movz, movk
+        int opc = (int)bits(insn, 30, 29), shift = (int)bits(insn, 22, 21) * 16;
+        uint64_t imm = (uint64_t)bits(insn, 20, 5) << shift;
+        if (opc == 0) setReg(cpu, rd, ~imm, 0, sf);
+        else if (opc == 2) setReg(cpu, rd, imm, 0, sf);
+        else if (opc == 3) setReg(cpu, rd, (getReg(cpu, rd, 0) & ~(0xffffull << shift)) | imm, 0, sf);
+        else fail(cpu, "unknown move-wide", insn);
+        NEXT();
+    }
+    g25: {   // sbfm, bfm, ubfm (lsl, lsr, asr, sxtw, ubfx...)
+        uint64_t wmask, tmask;
+        int immr = (int)bits(insn, 21, 16), imms = (int)bits(insn, 15, 10), width = sf ? 64 : 32;
+        if (!decodeBitMasks((int)bits(insn, 22, 22), imms, immr, sf, &wmask, &tmask))
+            fail(cpu, "bad bitfield in", insn);
+        uint64_t src = getReg(cpu, rn, 0), dst = getReg(cpu, rd, 0);
+        uint64_t rotated = rotateRight(src, immr, width), r;
+        switch (bits(insn, 30, 29)) {
+        case 0: {  // sbfm: copies the sign bit into the upper bits
+            uint64_t top = ((src >> imms) & 1) ? ~0ull : 0;
+            r = (top & ~tmask) | (rotated & wmask & tmask);
+            break;
+        }
+        case 1: {  // bfm: inserts bits, keeping the rest of the destination
+            uint64_t bottom = (dst & ~wmask) | (rotated & wmask);
+            r = (dst & ~tmask) | (bottom & tmask);
+            break;
+        }
+        case 2: r = rotated & wmask & tmask; break;  // ubfm
+        default: fail(cpu, "unknown bitfield", insn); DONE();
+        }
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g26: {   // extr (ror with an immediate)
+        int lsb = (int)bits(insn, 15, 10), width = sf ? 64 : 32;
+        uint64_t hi = getReg(cpu, rn, 0), lo = getReg(cpu, rm, 0);
+        if (!sf) { hi = (uint32_t)hi; lo = (uint32_t)lo; }
+        uint64_t r = lsb == 0 ? lo : (lo >> lsb) | (hi << (width - lsb));
+        setReg(cpu, rd, r, 0, sf);
+
+        NEXT();
+    }
+    // ---------------- arithmetic with registers
+    g27: {   // and, bic, orr, orn, eor, eon, ands, bics (mov, mvn, tst)
+        uint64_t b = shiftValue(getReg(cpu, rm, 0), (int)bits(insn, 23, 22), (int)bits(insn, 15, 10), sf);
+        if (insn & 0x00200000) b = ~b;
+        uint64_t a = getReg(cpu, rn, 0), r;
+        int opc = (int)bits(insn, 30, 29);
+        switch (opc) {
+        case 0: r = a & b; break;
+        case 1: r = a | b; break;
+        case 2: r = a ^ b; break;
+        default: r = a & b; setLogicFlags(cpu, r, sf); break;
+        }
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g28: {   // add, adds, sub, subs with a shifted register (neg, cmp)
+        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
+        uint64_t b = shiftValue(getReg(cpu, rm, 0), (int)bits(insn, 23, 22), (int)bits(insn, 15, 10), sf);
+        uint64_t a = getReg(cpu, rn, 0);
+        uint64_t r = sub ? addWithFlags(cpu, a, ~b, 1, sf, setFlags) : addWithFlags(cpu, a, b, 0, sf, setFlags);
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g29: {   // add, sub with an extended register (uses sp)
+        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
+        uint64_t b = extendValue(getReg(cpu, rm, 0), (int)bits(insn, 15, 13), (int)bits(insn, 12, 10));
+        uint64_t a = getReg(cpu, rn, 1);
+        uint64_t r = sub ? addWithFlags(cpu, a, ~b, 1, sf, setFlags) : addWithFlags(cpu, a, b, 0, sf, setFlags);
+        setReg(cpu, rd, r, !setFlags, sf);
+        NEXT();
+    }
+    g30: {   // adc, adcs, sbc, sbcs
+        int sub = (int)bits(insn, 30, 30), setFlags = (int)bits(insn, 29, 29);
+        uint64_t b = getReg(cpu, rm, 0);
+        uint64_t r = addWithFlags(cpu, getReg(cpu, rn, 0), sub ? ~b : b, cpu->c, sf, setFlags);
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g31: {   // csel, csinc, csinv, csneg (cset, cinc, cneg)
+        uint64_t r;
+        if (conditionHolds(cpu, (int)bits(insn, 15, 12))) {
+            r = getReg(cpu, rn, 0);
+        } else {
+            r = getReg(cpu, rm, 0);
+            int inv = (int)bits(insn, 30, 30), inc = (int)bits(insn, 10, 10);
+            if (inv) r = ~r;
+            if (inc) r += 1;
+        }
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g32: {   // ccmn, ccmp (register or immediate)
+        if (conditionHolds(cpu, (int)bits(insn, 15, 12))) {
+            uint64_t b = bits(insn, 11, 11) ? bits(insn, 20, 16) : getReg(cpu, rm, 0);
+            uint64_t a = getReg(cpu, rn, 0);
+            if (bits(insn, 30, 30)) addWithFlags(cpu, a, ~b, 1, sf, 1);
+            else addWithFlags(cpu, a, b, 0, sf, 1);
+        } else {
+            int nzcv = (int)bits(insn, 3, 0);
+            cpu->n = (nzcv >> 3) & 1; cpu->z = (nzcv >> 2) & 1; cpu->c = (nzcv >> 1) & 1; cpu->v = nzcv & 1;
+        }
+        NEXT();
+    }
+    g33: {   // udiv, sdiv, lslv, lsrv, asrv, rorv
+        uint64_t a = getReg(cpu, rn, 0), b = getReg(cpu, rm, 0), r;
+        int width = sf ? 64 : 32;
+        if (!sf) { a = (uint32_t)a; b = (uint32_t)b; }
+        switch (bits(insn, 15, 10)) {
+        case 2: r = b ? a / b : 0; break;  // dividing by zero gives 0 on ARM64, no crash
+        case 3:
+            if (b == 0) r = 0;
+            else if (sf) r = ((int64_t)a == INT64_MIN && (int64_t)b == -1) ? a : (uint64_t)((int64_t)a / (int64_t)b);
+            else r = ((int32_t)a == INT32_MIN && (int32_t)b == -1) ? a : (uint32_t)((int32_t)a / (int32_t)b);
+            break;
+        case 8: r = shiftValue(a, 0, (int)(b % (uint64_t)width), sf); break;
+        case 9: r = shiftValue(a, 1, (int)(b % (uint64_t)width), sf); break;
+        case 10: r = shiftValue(a, 2, (int)(b % (uint64_t)width), sf); break;
+        case 11: r = shiftValue(a, 3, (int)(b % (uint64_t)width), sf); break;
+        default: fail(cpu, "unknown 2-source instruction", insn); DONE();
+        }
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g34: {   // rbit, rev16, rev32, rev, clz, cls
+        uint64_t a = getReg(cpu, rn, 0), r = 0;
+        int width = sf ? 64 : 32;
+        if (!sf) a = (uint32_t)a;
+        switch (bits(insn, 15, 10)) {
+        case 0: for (int i = 0; i < width; i++) if (a & (1ull << i)) r |= 1ull << (width - 1 - i); break;
+        case 1: for (int i = 0; i < width; i += 16) r |= (uint64_t)__builtin_bswap16((uint16_t)(a >> i)) << i; break;
+        case 2:
+            if (sf) r = ((uint64_t)__builtin_bswap32((uint32_t)a)) | ((uint64_t)__builtin_bswap32((uint32_t)(a >> 32)) << 32);
+            else r = __builtin_bswap32((uint32_t)a);
+            break;
+        case 3: r = __builtin_bswap64(a); break;
+        case 4: r = a == 0 ? (uint64_t)width : (uint64_t)(sf ? __builtin_clzll(a) : __builtin_clz((uint32_t)a)); break;
+        case 5: {
+            uint64_t s = sf ? (uint64_t)((int64_t)a >> 63) : (uint64_t)((int32_t)a >> 31);
+            uint64_t t = (a ^ s) & (sf ? ~0ull : 0xffffffffull);
+            r = t == 0 ? (uint64_t)(width - 1) : (uint64_t)((sf ? __builtin_clzll(t) : __builtin_clz((uint32_t)t)) - 1);
+            break;
+        }
+        default: fail(cpu, "unknown 1-source instruction", insn); DONE();
+        }
+        setReg(cpu, rd, r, 0, sf);
+        NEXT();
+    }
+    g35: {   // madd, msub, smaddl, umaddl, smulh, umulh (mul, mneg)
+        int op31 = (int)bits(insn, 23, 21), o0 = (int)bits(insn, 15, 15), ra = (int)bits(insn, 14, 10);
+        uint64_t a = getReg(cpu, rn, 0), b = getReg(cpu, rm, 0), acc = getReg(cpu, ra, 0), r;
+        switch (op31) {
+        case 0: r = o0 ? acc - a * b : acc + a * b; break;
+        case 1: { int64_t p = (int64_t)(int32_t)a * (int32_t)b; r = o0 ? acc - (uint64_t)p : acc + (uint64_t)p; break; }
+        case 5: { uint64_t p = (uint64_t)(uint32_t)a * (uint32_t)b; r = o0 ? acc - p : acc + p; break; }
+        case 2: r = (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); break;
+        case 6: r = (uint64_t)(((unsigned __int128)a * b) >> 64); break;
+        default: fail(cpu, "unknown multiply", insn); DONE();
+        }
+        setReg(cpu, rd, r, 0, sf);
+
+
+        NEXT();
+    }
+    // ---------------- atomic instructions (for threads)
+    //
+    // The emulator runs one thread, so nothing can come between a load and a
+    // store: "exclusive" stores always succeed and the read-modify-write
+    // instructions are just a load, an operation and a store.
+    g36: {   // ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
+        int size = (int)bits(insn, 31, 30), isLoad = (int)bits(insn, 22, 22);
+        int o2 = (int)bits(insn, 23, 23), o1 = (int)bits(insn, 21, 21);
+        int rs = (int)bits(insn, 20, 16), rt2 = (int)bits(insn, 14, 10);
+        uint64_t addr = getReg(cpu, rn, 1);
+        int bytes = 1 << size;
+        if (o2 == 1 && o1 == 1) {                            // cas, casa, casl, casal: compare and swap
+            uint64_t mask = bytes == 8 ? ~0ull : (1ull << (8 * bytes)) - 1;
+            uint64_t old = load(addr, bytes);
+            if (old == (getReg(cpu, rs, 0) & mask)) store(addr, getReg(cpu, rd, 0), bytes);
+            setReg(cpu, rs, old, 0, size == 3);
+        } else if (o2 == 0 && o1 == 1 && size < 2) {         // casp(a)(l): compare and swap a pair
+            // size 0: two 32-bit words, 1: two 64-bit words. Compares memory with
+            // rs:rs+1; if equal, stores rt:rt+1 (here rd = rt). rs:rs+1 get the old values.
+            if (rt2 != 31 || (rs & 1) || (rd & 1)) fail(cpu, "unknown instruction", insn);
+            int each = size ? 8 : 4;
+            uint64_t mask = each == 8 ? ~0ull : 0xffffffffull;
+            uint64_t old1 = load(addr, each), old2 = load(addr + (uint64_t)each, each);
+            if (old1 == (getReg(cpu, rs, 0) & mask) && old2 == (getReg(cpu, rs + 1, 0) & mask)) {
+                store(addr, getReg(cpu, rd, 0), each);
+                store(addr + (uint64_t)each, getReg(cpu, rd + 1, 0), each);
+            }
+            setReg(cpu, rs, old1, 0, size == 1);
+            setReg(cpu, rs + 1, old2, 0, size == 1);
+        } else if (o2 == 0 && o1 == 1 && size >= 2) {        // ldxp/stxp/ldaxp/stlxp: pairs
+            int each = size == 3 ? 8 : 4;
+            if (isLoad) {
+                setReg(cpu, rd, load(addr, each), 0, 1);
+                setReg(cpu, rt2, load(addr + (uint64_t)each, each), 0, 1);
+                cpu->exclusiveStamp = lockHandovers + 1;
+            } else {
+                int ok = cpu->exclusiveStamp == lockHandovers + 1;
+                if (ok) {
+                    store(addr, getReg(cpu, rd, 0), each);
+                    store(addr + (uint64_t)each, getReg(cpu, rt2, 0), each);
+                }
+                setReg(cpu, rs, ok ? 0 : 1, 0, 0);           // 0 = the store succeeded
+                cpu->exclusiveStamp = 0;
+            }
+        } else if (o1 == 0) {                                // single register: exclusive or acquire/release
+            // An exclusive store (stxr) only succeeds if no other thread ran since
+            // the exclusive load (ldxr); otherwise it reports 1 and the code retries.
+            if (isLoad) {
+                setReg(cpu, rd, load(addr, bytes), 0, 1);
+                if (o2 == 0) cpu->exclusiveStamp = lockHandovers + 1;
+            } else if (o2 == 0) {
+                int ok = cpu->exclusiveStamp == lockHandovers + 1;
+                if (ok) store(addr, getReg(cpu, rd, 0), bytes);
+                setReg(cpu, rs, ok ? 0 : 1, 0, 0);
+                cpu->exclusiveStamp = 0;
+            } else {
+                store(addr, getReg(cpu, rd, 0), bytes);
+            }
+        } else {
+            fail(cpu, "unknown exclusive instruction", insn);
+        }
+        NEXT();
+    }
+    g37: {
+        // ldadd, ldclr, ldeor, ldset, ldsmax, ldsmin, ldumax, ldumin, swp (the "LSE" atomics)
+        int size = (int)bits(insn, 31, 30), opc = (int)bits(insn, 14, 12), isSwap = (int)bits(insn, 15, 15);
+        int rs = (int)bits(insn, 20, 16), bytes = 1 << size, width = 8 * bytes;
+        uint64_t addr = getReg(cpu, rn, 1);
+        uint64_t mask = bytes == 8 ? ~0ull : (1ull << width) - 1;
+        uint64_t old = load(addr, bytes), val = getReg(cpu, rs, 0) & mask, r;
+        if (isSwap) {
+            r = val;
+        } else {
+            int64_t so = signExtend(old, width), sv = signExtend(val, width);
+            switch (opc) {
+            case 0: r = old + val; break;                    // add
+            case 1: r = old & ~val; break;                   // clear bits
+            case 2: r = old ^ val; break;                    // exclusive or
+            case 3: r = old | val; break;                    // set bits
+            case 4: r = so > sv ? old : val; break;          // signed maximum
+            case 5: r = so < sv ? old : val; break;          // signed minimum
+            case 6: r = old > val ? old : val; break;        // unsigned maximum
+            default: r = old < val ? old : val; break;       // unsigned minimum
+            }
+        }
+        store(addr, r, bytes);
+        setReg(cpu, rd, old, 0, size == 3);                  // rd gets the old value (st* forms use xzr)
+        NEXT();
+    }
+    // ---------------- loads and stores
+    g38: {   // ldr/str with an unsigned offset
+        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }
+        int size = (int)bits(insn, 31, 30);
+        uint64_t addr = getReg(cpu, rn, 1) + ((uint64_t)bits(insn, 21, 10) << size);
+        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, addr);
+        NEXT();
+    }
+    g39: {   // ldur/stur, and pre- and post-indexed ldr/str
+        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }
+        int size = (int)bits(insn, 31, 30), mode = (int)bits(insn, 11, 10);
+        int64_t offset = signExtend(bits(insn, 20, 12), 9);
+        uint64_t base = getReg(cpu, rn, 1);
+        uint64_t addr = mode == 1 ? base : base + (uint64_t)offset;   // post-index uses the old address
+        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, addr);
+        if (mode == 1 || mode == 3) setReg(cpu, rn, base + (uint64_t)offset, 1, 1);  // write the new base back
+        NEXT();
+    }
+    g40: {   // ldr/str with a register offset
+        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }
+        int size = (int)bits(insn, 31, 30);
+        uint64_t offset = extendValue(getReg(cpu, rm, 0), (int)bits(insn, 15, 13), bits(insn, 12, 12) ? size : 0);
+        loadStore(cpu, size, (int)bits(insn, 23, 22), rd, getReg(cpu, rn, 1) + offset);
+        NEXT();
+    }
+    g41: {   // ldr from a literal (pc-relative)
+        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }
+        uint64_t addr = cpu->pc + (uint64_t)(signExtend(bits(insn, 23, 5), 19) << 2);
+        int opc = (int)bits(insn, 31, 30);
+        if (opc == 0) loadStore(cpu, 2, 1, rd, addr);
+        else if (opc == 1) loadStore(cpu, 3, 1, rd, addr);
+        else if (opc == 2) loadStore(cpu, 2, 2, rd, addr);
+        NEXT();
+    }
+    g42: {   // ldp/stp: two registers at once
+        if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }
+        int opc = (int)bits(insn, 31, 30), mode = (int)bits(insn, 24, 23), isLoad = (int)bits(insn, 22, 22);
+        int rt2 = (int)bits(insn, 14, 10);
+        int size = opc == 2 ? 3 : 2;
+        int64_t offset = signExtend(bits(insn, 21, 15), 7) << size;
+        uint64_t base = getReg(cpu, rn, 1);
+        uint64_t addr = mode == 1 ? base : base + (uint64_t)offset;
+        int loadKind = opc == 1 ? 2 : 1;   // ldpsw sign-extends
+        if (isLoad) {
+            uint64_t a = load(addr, 1 << size), b = load(addr + (1u << size), 1 << size);
+            if (loadKind == 2) { a = (uint64_t)signExtend(a, 32); b = (uint64_t)signExtend(b, 32); }
+            setReg(cpu, rd, a, 0, 1);
+            setReg(cpu, rt2, b, 0, 1);
+        } else {
+            store(addr, getReg(cpu, rd, 0), 1 << size);
+            store(addr + (1u << size), getReg(cpu, rt2, 0), 1 << size);
+        }
+        if (mode == 1 || mode == 3) setReg(cpu, rn, base + (uint64_t)offset, 1, 1);
+        NEXT();
+    }
+    gFpSimd:   // floating point and SIMD (fpsimd.c)
+        if (executeFpSimd(cpu, insn)) NEXT();
+        fail(cpu, "unknown instruction", insn);
+
+finished:
+    return;
+#undef DISPATCH
+#undef DONE
+#undef NEXT
 }
 
 uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
