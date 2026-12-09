@@ -3,7 +3,7 @@
 An ARM64 (AArch64) emulator in C for Linux on x86-64 PCs. It runs ARM64 Linux
 and Android code: whole static programs, or Android shared libraries (`.so`)
 that it loads, links and calls itself. It was written for
-[rbxrt](https://github.com/Momwhyareyouhere/rbxrt), which uses it to run the
+[apk-launcher](https://github.com/Momwhyareyouhere/apk-launcher), which uses it to run the
 phone (arm64-v8a) engine of an Android app on a PC.
 
 It is an interpreter: it reads each ARM64 instruction, works out what it means
@@ -73,7 +73,7 @@ uint64_t r = a64_call(cpu, a64_symbol("foo"), args, 2);
 arguments the ARM64 calling convention allows (floating-point values in
 v0-v7, the rest on the stack) and returns the floating-point result too.
 `a64_open` gives a loaded library, and `a64_library_symbol` looks up that
-library's own exports. Users: [rbxrt](https://github.com/Momwhyareyouhere/rbxrt),
+library's own exports. Users: [apk-launcher](https://github.com/Momwhyareyouhere/apk-launcher),
 and [dexvm](https://github.com/Momwhyareyouhere/dexvm) for JNI.
 
 ## Finding problems
