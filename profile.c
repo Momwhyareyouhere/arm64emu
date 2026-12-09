@@ -20,6 +20,7 @@
 #include <sys/resource.h>
 #include <time.h>
 
+#include "jit.h"
 #include "cpu.h"
 #include "threads.h"
 
@@ -75,6 +76,14 @@ static void report(double now)
             (double)(lockHandovers - lastHandovers) / wall,
             (double)(hostCallsTotal - lastHostCalls) / wall,
             100.0 * (cpu - lastCpu) / wall);
+    {
+        static uint64_t lastJit, lastTotal, lastFlushes, lastBlocks;
+        uint64_t total = totalInstructions;
+        fprintf(stderr, "  JIT: %.0f%% of the instructions, %lu blocks translated, %lu flushes\n",
+                total > lastTotal ? 100.0 * (double)(jitInstructions - lastJit) / (double)(total - lastTotal) : 0.0,
+                (unsigned long)(jitBlocksTranslated - lastBlocks), (unsigned long)(jitFlushes - lastFlushes));
+        lastJit = jitInstructions; lastTotal = total; lastFlushes = jitFlushes; lastBlocks = jitBlocksTranslated;
+    }
 
     // Top PCs (all time). Selection by repeated scans: fine for a report.
     fprintf(stderr, "  hottest guest code (%lu samples, each ~4096 instructions%s):\n",

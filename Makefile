@@ -15,8 +15,8 @@ LIBTESTS = tests/arm64/libhelper.so tests/arm64/libdemo.so tests/native/libhelpe
 
 all: arm64emu libarm64emu.a tests/hello tests/fptest-v80 tests/fptest-v81 tests/fptest-native $(LIBTESTS)
 
-SOURCES = emu.c fpsimd.c loader.c hostlib.c threads.c api.c profile.c nativecall.S
-HEADERS = cpu.h threads.h arm64emu.h
+SOURCES = emu.c fpsimd.c loader.c hostlib.c threads.c api.c profile.c jit.c nativecall.S
+HEADERS = cpu.h threads.h arm64emu.h jit.h
 
 arm64emu: $(SOURCES) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ $(SOURCES) -lm -lpthread
@@ -68,13 +68,21 @@ tests/fptest-v81: tests/fptest.c
 tests/fptest-native: tests/fptest.c
 	clang -msse4.1 $(FPFLAGS) -o $@ $<
 
-test: all
+tests/native/jittest: tests/jittest.c libarm64emu.a
+	mkdir -p tests/native
+	$(CC) -O2 -o $@ $< libarm64emu.a -lm -lpthread
+
+# With the JIT (the default) and once without it (ARM64EMU_JIT=0: the interpreter alone)
+test: all tests/native/jittest
+	./tests/native/jittest
 	./arm64emu tests/hello
 	./tests/fptest-native > tests/expected.txt
 	./arm64emu tests/fptest-v80 > tests/out-v80.txt
 	./arm64emu tests/fptest-v81 > tests/out-v81.txt
 	diff tests/expected.txt tests/out-v80.txt && echo "ARMv8.0 test: same as the PC"
 	diff tests/expected.txt tests/out-v81.txt && echo "ARMv8.1 test: same as the PC"
+	ARM64EMU_JIT=0 ./arm64emu tests/fptest-v81 > tests/out-nojit.txt
+	diff tests/expected.txt tests/out-nojit.txt && echo "ARMv8.1 test without the JIT: same as the PC"
 	./tests/native/rundemo ./tests/native/libdemo.so demo_main 7 > tests/lib-expected.txt
 	./arm64emu --lib tests/arm64/libdemo.so --call demo_main 7 > tests/lib-out.txt
 	diff tests/lib-expected.txt tests/lib-out.txt && echo "shared library test: same as the PC"
@@ -88,7 +96,7 @@ test: all
 clean:
 	rm -f arm64emu tests/hello tests/fptest-v80 tests/fptest-v81 tests/fptest-native tests/bench-arm64 tests/bench-native
 	rm -f tests/expected.txt tests/out-v80.txt tests/out-v81.txt tests/lib-expected.txt tests/lib-out.txt \
-	      tests/thread-expected.txt tests/thread-out.txt tests/api-out.txt
+	      tests/thread-expected.txt tests/thread-out.txt tests/api-out.txt tests/out-nojit.txt
 	rm -rf tests/arm64 tests/native build libarm64emu.a
 
 .PHONY: all test clean

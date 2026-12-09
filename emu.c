@@ -37,6 +37,7 @@
 #include <ucontext.h>
 
 #include "cpu.h"
+#include "jit.h"
 #include "threads.h"
 
 // ---------------------------------------------------------------- the CPU
@@ -152,7 +153,7 @@ static uint64_t extendValue(uint64_t v, int option, int shift)
 // bits (N, immr, imms) as a repeating pattern of ones, rotated. This unpacks
 // them (the DecodeBitMasks function of the ARM manual). wmask is the value
 // itself; tmask is used by the bitfield instructions.
-static int decodeBitMasks(int n, int imms, int immr, int sf, uint64_t* wmask, uint64_t* tmask)
+int decodeBitMasks(int n, int imms, int immr, int sf, uint64_t* wmask, uint64_t* tmask)
 {
     int combined = (n << 6) | (~imms & 0x3f);
     int len = -1;
@@ -261,15 +262,17 @@ void systemCall(Cpu* cpu)
     case 135: r = 0; break;                                         // rt_sigprocmask
     case 134: r = 0; break;                                         // rt_sigaction
     case 222: r = syscall(SYS_mmap, x[0], x[1], x[2], x[3], x[4], x[5]); break;
-    case 215: r = syscall(SYS_munmap, x[0], x[1]); break;
-    case 226: r = syscall(SYS_mprotect, x[0], x[1], x[2]); break;
+    case 215: r = syscall(SYS_munmap, x[0], x[1]); jitMemoryChanged(x[0], x[1]); break;   // code there may be gone
+    case 226: r = syscall(SYS_mprotect, x[0], x[1], x[2]); if (x[2] & PROT_EXEC) jitMemoryChanged(x[0], x[1]); break;
     case 233: r = 0; break;                                         // madvise: only a hint
     case 167: r = 0; break;                                         // prctl: naming threads etc.
     case 283: r = 0; break;                                         // membarrier
     case 93:  // exit
     case 94:  // exit_group
-        if (getenv("ARM64EMU_STATS"))
+        if (getenv("ARM64EMU_STATS")) {
             fprintf(stderr, "arm64emu: %lu instructions executed\n", (unsigned long)cpu->executed);
+            fprintf(stderr, "arm64emu: %lu of them as JIT-translated code\n", (unsigned long)jitInstructions);
+        }
         exit((int)x[0]);
     default:
         fprintf(stderr, "arm64emu: system call %lu is not supported yet\n", (unsigned long)x[8]);
@@ -287,7 +290,7 @@ void systemCall(Cpu* cpu)
 // that decides (the first that matches). Depends on the instruction word alone,
 // so run() remembers the answer (see the decode cache there).
 enum { GROUP_FPSIMD = 43 };   // everything else: floating point and SIMD (fpsimd.c), or unknown
-static int classify(uint32_t insn)
+int classifyInstruction(uint32_t insn)
 {
     if ((insn & 0x7c000000) == 0x14000000) return 1;   // b, bl
     if ((insn & 0xff000010) == 0x54000000) return 2;   // b.cond
@@ -530,21 +533,23 @@ static inline int decode(uint64_t pc, uint32_t insn)
     DecodeEntry* e = &decodeCache[(pc >> 2) & ((1 << DECODE_CACHE_BITS) - 1)];
     if (e->insn != insn) {
         e->insn = insn;
-        e->group = (uint32_t)classify(insn);
+        e->group = (uint32_t)classifyInstruction(insn);
     }
     return (int)e->group;
 }
 
-// Every 4096 instructions: the count, other threads' turn, the profiler
-static __attribute__((noinline)) void everyTurn(Cpu* cpu)
+// Every 4096 instructions or so: the count, other threads' turn, the profiler
+static __attribute__((noinline)) void everyTurn(Cpu* cpu, uint32_t count)
 {
-    totalInstructions += 4096;                   // (only one thread runs at a time: no atomics needed)
+    totalInstructions += count;                  // (only one thread runs at a time: no atomics needed)
     if (threadsWaiting) globalYield();
     if (profileEnabled()) profileSample(cpu);
 }
 
 // Runs instructions until a function started by callGuest() returns.
 //
+// Translated blocks run first (jit.c); the interpreter takes the instructions
+// the JIT does not know:
 // 1. fetch the instruction, 2. find its group (decode, cached), 3. jump to the
 // group's code, which executes it. Each group ends with its own copy of that
 // jump (NEXT / DONE below) instead of all sharing one switch: the processor
@@ -562,7 +567,7 @@ static void run(Cpu* cpu)
         [GROUP_FPSIMD] = &&gFpSimd
     };
     if (!decodeCacheReady) {                         // empty entries hold word 0: give them its group
-        int g = classify(0);
+        int g = classifyInstruction(0);
         for (int i = 0; i < (1 << DECODE_CACHE_BITS); i++) decodeCache[i] = (DecodeEntry){0, (uint32_t)g};
         decodeCacheReady = 1;
     }
@@ -573,7 +578,16 @@ static void run(Cpu* cpu)
 // Fetches the instruction at pc and jumps to its group
 #define DISPATCH() do {                                                                \
         if (cpu->returned) goto finished;                                              \
-        if (++sinceTurn >= 4096) { sinceTurn = 0; everyTurn(cpu); }                    \
+        if (jitEnabled) {               /* translated blocks, one after the other */  \
+            JitFn block;                                                               \
+            while ((block = jitBlock(cpu->pc)) != NULL) {                              \
+                runningCpu = cpu;                                                      \
+                uint32_t ran = (uint32_t)block(cpu);                                   \
+                jitInstructions += ran;                                                \
+                if ((sinceTurn += ran) >= 4096) { everyTurn(cpu, sinceTurn); sinceTurn = 0; } \
+            }                                                                          \
+        }                                                                              \
+        if (++sinceTurn >= 4096) { everyTurn(cpu, sinceTurn); sinceTurn = 0; }         \
         runningCpu = cpu;                                                              \
         insn = (uint32_t)load(cpu->pc, 4);                                             \
         if (trace) fprintf(stderr, "%#10lx: %08x\n", (unsigned long)cpu->pc, insn);    \
@@ -1038,6 +1052,16 @@ finished:
 #undef NEXT
 }
 
+// Runs from pc until "svc #0xffff" (tests/jittest.c); returns where it stopped
+uint64_t runAt(Cpu* cpu, uint64_t pc)
+{
+    cpu->pc = pc;
+    cpu->returned = 0;
+    run(cpu);
+    cpu->returned = 0;
+    return cpu->pc;
+}
+
 uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
 {
     // Keep what the ARM64 code that called us (through a host function) still needs
@@ -1072,7 +1096,10 @@ static void libraryMode(Cpu* cpu, int argc, char** argv)
         printf("%s returned %ld\n", argv[4], (long)r);
     }
     fflush(stdout);
-    if (getenv("ARM64EMU_STATS")) fprintf(stderr, "arm64emu: %lu instructions executed\n", (unsigned long)cpu->executed);
+    if (getenv("ARM64EMU_STATS")) {
+        fprintf(stderr, "arm64emu: %lu instructions executed\n", (unsigned long)cpu->executed);
+        fprintf(stderr, "arm64emu: %lu of them as JIT-translated code\n", (unsigned long)jitInstructions);
+    }
     exit(0);
 }
 
@@ -1084,6 +1111,7 @@ int main(int argc, char** argv)
         return 2;
     }
     trace = getenv("ARM64EMU_TRACE") != NULL;
+    if (trace) jitEnabled = 0;                       // a trace shows every instruction: interpret them all
 
     Cpu* cpuPtr = threadsMainCpu();   // the main thread's registers (threads.c)
     #define cpu (*cpuPtr)

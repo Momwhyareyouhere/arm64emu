@@ -31,6 +31,7 @@
 #include <strings.h>
 
 #include "cpu.h"
+#include "jit.h"
 #include "threads.h"
 #include "arm64emu.h"
 
@@ -656,8 +657,13 @@ static void h_mmap(Cpu* cpu)
     void* r = mmap(PTR(0), X(1), (int)X(2), (int)X(3), (int)X(4), (off_t)X(5));
     RET(r);
 }
-static void h_munmap(Cpu* cpu) { RET(munmap(PTR(0), X(1))); }
-static void h_mprotect(Cpu* cpu) { RET(mprotect(PTR(0), X(1), (int)X(2))); }
+// code there may be gone or new: the JIT forgets its translations
+static void h_munmap(Cpu* cpu) { RET(munmap(PTR(0), X(1))); jitMemoryChanged(X(0), X(1)); }
+static void h_mprotect(Cpu* cpu)
+{
+    RET(mprotect(PTR(0), X(1), (int)X(2)));
+    if (X(2) & PROT_EXEC) jitMemoryChanged(X(0), X(1));
+}
 static void h_mremap(Cpu* cpu) { RET(mremap(PTR(0), X(1), X(2), (int)X(3), PTR(4))); }
 static void h_msync(Cpu* cpu) { RET(msync(PTR(0), X(1), (int)X(2))); }
 static void h_write(Cpu* cpu) { if (X(0) == 2) fflush(stdout); RET(write((int)X(0), PTR(1), X(2))); }

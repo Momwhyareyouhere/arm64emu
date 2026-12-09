@@ -1,0 +1,24 @@
+// jit.h: the JIT ("just in time" translator, jit.c) for the main loop in emu.c.
+//
+// A block (ARM64 instructions up to the next branch) is translated once into
+// x86-64 code; then the main loop runs that instead of interpreting each
+// instruction. Instructions the JIT does not know yet end a block, and the
+// interpreter runs them.
+#pragma once
+#include <stdint.h>
+#include "cpu.h"
+
+typedef int (*JitFn)(Cpu* cpu);       // runs a block, sets cpu->pc; returns how many instructions ran
+
+extern int jitEnabled;                // ARM64EMU_JIT=0 turns it off
+extern uint64_t jitInstructions;      // instructions run as translated code (for the statistics)
+
+JitFn jitBlock(uint64_t pc);          // the block that starts at pc (translated on first use); NULL: interpret
+void jitFlush(void);                  // forget all translations
+void jitMemoryChanged(uint64_t addr, uint64_t len);   // unmapped or made executable: flushes if code from there was translated
+extern uint64_t jitFlushes, jitBlocksTranslated;      // (for the profiler)
+int jitTranslatable(uint32_t insn, uint64_t pc);   // whether the JIT knows this instruction (tests)
+
+// From emu.c: the interpreter's decoding, shared with the JIT
+int classifyInstruction(uint32_t insn);
+int decodeBitMasks(int n, int imms, int immr, int sf, uint64_t* wmask, uint64_t* tmask);

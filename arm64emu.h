@@ -46,5 +46,10 @@ uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* args, uint64_t* fpR
 typedef struct Library A64Library;
 A64Library* a64_open(Cpu* cpu, const char* path);            // NULL on failure; loading twice gives the same one
 uint64_t a64_library_symbol(A64Library* lib, const char* name);  // an export of that library only, or 0
+
+// The JIT (on by default; ARM64EMU_JIT=0 turns it off): for tests
+void a64_set_jit(int on);
+void a64_jit_flush(void);                                    // forget all translated code
+uint64_t a64_debug_run(Cpu* cpu, uint64_t pc);              // run from pc to "svc #0xffff"; returns the pc after it
 uint64_t a64_callback_stub(int64_t id, const char* name);   // an ARM64 address that calls gocall(id)
 uint64_t a64_native_stub(uint64_t fn, const char* name);    // an ARM64 address that calls native fn

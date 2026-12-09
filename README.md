@@ -45,6 +45,11 @@ emulator's output must match the PC's bit for bit (floats are printed as raw
 bits). Every new instruction gets a case in `tests/fptest.c`, with the edge
 cases that matter: saturation, NaN, -0, shifts by the full lane width.
 
+`tests/jittest.c` checks the JIT against the interpreter: 3000 random
+instructions of each kind the JIT translates, with random registers, flags and
+memory, run both ways; registers, flags, memory and the next pc must match.
+`make test` also runs the floating point test once with `ARM64EMU_JIT=0`.
+
 ## Using it
 
 ```sh
@@ -76,8 +81,9 @@ and [dexvm](https://github.com/Momwhyareyouhere/dexvm) for JNI.
 | Setting | What it does |
 | --- | --- |
 | `ARM64EMU_PROFILE=1` | every 30 s: instructions/s, lock handovers/s, CPU use, the hottest guest code (library + offset) and the most called imports |
-| `ARM64EMU_STATS=1` | the number of instructions at the end |
-| `ARM64EMU_TRACE=1` | every instruction (very slow, very long) |
+| `ARM64EMU_STATS=1` | the number of instructions at the end, and how many ran as JIT code |
+| `ARM64EMU_JIT=0` | no JIT: the interpreter runs everything (to tell whether a problem is the JIT's) |
+| `ARM64EMU_TRACE=1` | every instruction (very slow, very long; turns the JIT off) |
 | `ARM64EMU_VERBOSE=1` | loader messages: missing imports, `dlopen`, `dlsym` |
 | `ARM64EMU_BACKTRACE=1` | the PC-side call chain on a crash |
 
@@ -96,28 +102,39 @@ An unknown instruction stops the emulator with its encoding and address.
 | `loader.c` | loading, relocating and linking libraries |
 | `hostlib.c` | the C library functions, run natively |
 | `threads.c` | threads, the global lock, mutexes, condition variables |
+| `jit.c`, `jit.h` | the JIT: ARM64 blocks translated into x86-64 code |
 | `profile.c` | the profiler (`ARM64EMU_PROFILE`) |
 | `api.c`, `arm64emu.h`, `nativecall.S` | the library interface |
 | `tests/` | test programs, built for both processors |
 
 ## Speed
 
-About 30-35 times slower than the PC running the same code natively (`make
-bench`: about 90 million ARM64 instructions a second; the Roblox engine in
-rbxrt runs at about 45 million, with 50 threads taking turns).
+About 13 times slower than the PC running the same code natively (`make
+bench`: about 215 million ARM64 instructions a second; the Roblox engine in
+rbxrt runs at about 55-60 million, with 50 threads taking turns and many calls
+into the PC's libraries).
 
-How the main loop (`run` in `emu.c`) gets there:
-
-- **Decode cache.** `classify()` finds an instruction's group by checking
-  ~40 bit patterns in order. A table remembers the answer for each address,
-  together with the instruction word; a hit needs the same word, so the answer
-  is right even when code changes.
-- **Threaded dispatch.** Each group's code ends with its own jump to the next
-  instruction (GNU C's labels as values), not one shared `switch`: the
+- **JIT** (`jit.c`). A block of ARM64 code, up to the next branch, is
+  translated once into x86-64 code, which then runs instead of the
+  interpreter. It knows the common integer instructions: arithmetic, logic,
+  shifts and bit fields, multiplies, conditional selects, loads and stores,
+  and branches. A block ends before an instruction it does not know (floating
+  point, SIMD, atomics, system instructions): the interpreter runs that one.
+  The ARM64 registers stay in the `Cpu` struct, so the two can take turns at
+  any instruction. In the engine about 90% of the instructions run as JIT
+  code. Translations are dropped when memory they came from is unmapped or
+  made executable again.
+- **Decode cache.** For the interpreter: `classifyInstruction()` finds an
+  instruction's group by checking ~40 bit patterns in order. A table
+  remembers the answer for each address, together with the instruction word;
+  a hit needs the same word, so the answer is right even when code changes.
+- **Threaded dispatch.** Each interpreter group ends with its own jump to the
+  next instruction (GNU C's labels as values), not one shared `switch`: the
   processor predicts many jumps much better than one.
 
-Together 1.5 times faster than before. Next: a JIT, which translates ARM64
-code into x86-64 code.
+Next for the JIT: keeping ARM64 registers in x86 registers within a block,
+jumping from block to block without going back to the main loop, and
+floating point and SIMD instructions.
 
 ## License
 

@@ -6,6 +6,7 @@
 
 #include "arm64emu.h"
 #include "threads.h"
+#include "jit.h"
 
 A64Resolver a64Resolve;      // used by loader.c and hostlib.c
 A64Callback a64GoCall;
@@ -77,6 +78,18 @@ A64Library* a64_open(Cpu* cpu, const char* path)
 }
 
 uint64_t a64_library_symbol(A64Library* lib, const char* name) { return lib ? librarySymbol(lib, name) : 0; }
+
+// The JIT (jit.c): on or off, forget the translations, and a test entry
+void a64_set_jit(int on) { jitEnabled = on; }
+void a64_jit_flush(void) { globalLock(); jitFlush(); globalUnlock(); }
+uint64_t runAt(Cpu* cpu, uint64_t pc);
+uint64_t a64_debug_run(Cpu* cpu, uint64_t pc)
+{
+    globalLock();
+    uint64_t r = runAt(cpu, pc);
+    globalUnlock();
+    return r;
+}
 
 extern volatile uint64_t totalInstructions;
 uint64_t a64_instructions(void) { return totalInstructions; }
