@@ -122,6 +122,8 @@ int main(int argc, char** argv)
             int rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
             if (kind == MEM_INDEX && rm == rn) continue;      // one register can't be both base and small index
             if (classifyInstruction(insn) != groups[g].group || !jitTranslatable(insn, at)) continue;
+            // SIMD loads/stores: the JIT calls the interpreter's own function for them
+            if ((kind == MEM_BASE || kind == MEM_INDEX || kind == LITERAL) && (insn & 0x04000000)) continue;
 
             State start;
             for (int i = 0; i < 31; i++) start.x[i] = rnd();

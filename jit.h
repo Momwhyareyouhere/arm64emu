@@ -8,12 +8,13 @@
 #include <stdint.h>
 #include "cpu.h"
 
-typedef int (*JitFn)(Cpu* cpu);       // runs a block, sets cpu->pc; returns how many instructions ran
+typedef int (*JitFn)(Cpu* cpu);       // runs a block (and the blocks it jumps to) while cpu->jitBudget lasts; sets cpu->pc
 
 extern int jitEnabled;                // ARM64EMU_JIT=0 turns it off
 extern uint64_t jitInstructions;      // instructions run as translated code (for the statistics)
 
 JitFn jitBlock(uint64_t pc);          // the block that starts at pc (translated on first use); NULL: interpret
+void jitLink(Cpu* cpu);               // after a block: lets the jump it left by go straight to the next block
 void jitFlush(void);                  // forget all translations
 void jitMemoryChanged(uint64_t addr, uint64_t len);   // unmapped or made executable: flushes if code from there was translated
 extern uint64_t jitFlushes, jitBlocksTranslated;      // (for the profiler)

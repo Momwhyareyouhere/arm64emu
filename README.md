@@ -109,21 +109,30 @@ An unknown instruction stops the emulator with its encoding and address.
 
 ## Speed
 
-About 13 times slower than the PC running the same code natively (`make
-bench`: about 215 million ARM64 instructions a second; the Roblox engine in
-rbxrt runs at about 55-60 million, with 50 threads taking turns and many calls
-into the PC's libraries).
+About 8 times slower than the PC running the same code natively (`make
+bench`: about 360 million ARM64 instructions a second, nearly all of them as
+JIT code). Real programs are slower than that: the Roblox engine in rbxrt ran
+at about 55-60 million with JIT stage 1, with 50 threads taking turns and many
+calls into the PC's libraries.
 
 - **JIT** (`jit.c`). A block of ARM64 code, up to the next branch, is
   translated once into x86-64 code, which then runs instead of the
   interpreter. It knows the common integer instructions: arithmetic, logic,
   shifts and bit fields, multiplies, conditional selects, loads and stores,
-  and branches. A block ends before an instruction it does not know (floating
-  point, SIMD, atomics, system instructions): the interpreter runs that one.
+  and branches. Floating point and SIMD instructions call the interpreter's
+  own function for that one instruction (`executeFpSimd`) from the translated
+  code, so they don't end a block. A block ends before an instruction it does
+  not know (atomics, system instructions): the interpreter runs that one.
   The ARM64 registers stay in the `Cpu` struct, so the two can take turns at
   any instruction. In the engine about 90% of the instructions run as JIT
   code. Translations are dropped when memory they came from is unmapped or
   made executable again.
+- **Block chaining.** A block leaves by a jump that, the first time, goes back
+  to the main loop; the loop then points that jump straight at the next block
+  (`jitLink`). `ret`, `br` and `blr` look their target up in the block table
+  from the translated code. `cpu->jitBudget` makes translated code return to
+  the main loop every ~4096 instructions, so other threads and signals still
+  get their turn.
 - **Decode cache.** For the interpreter: `classifyInstruction()` finds an
   instruction's group by checking ~40 bit patterns in order. A table
   remembers the answer for each address, together with the instruction word;
@@ -133,8 +142,8 @@ into the PC's libraries).
   processor predicts many jumps much better than one.
 
 Next for the JIT: keeping ARM64 registers in x86 registers within a block,
-jumping from block to block without going back to the main loop, and
-floating point and SIMD instructions.
+and translating floating point and SIMD into SSE instead of calling the
+interpreter.
 
 ## License
 

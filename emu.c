@@ -582,8 +582,12 @@ static void run(Cpu* cpu)
             JitFn block;                                                               \
             while ((block = jitBlock(cpu->pc)) != NULL) {                              \
                 runningCpu = cpu;                                                      \
-                uint32_t ran = (uint32_t)block(cpu);                                   \
+                int64_t budget = 4096 - (int64_t)sinceTurn;                            \
+                cpu->jitBudget = budget;                                               \
+                block(cpu);                                                            \
+                uint32_t ran = (uint32_t)(budget - cpu->jitBudget);                    \
                 jitInstructions += ran;                                                \
+                jitLink(cpu);                                                          \
                 if ((sinceTurn += ran) >= 4096) { everyTurn(cpu, sinceTurn); sinceTurn = 0; } \
             }                                                                          \
         }                                                                              \

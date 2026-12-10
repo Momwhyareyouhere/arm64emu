@@ -11,6 +11,12 @@
 // Every instruction does exactly what the interpreter does (emu.c's groups);
 // tests/jittest.c runs thousands of random instructions both ways and compares.
 //
+// Blocks jump straight into each other ("chaining"): a block leaves by a jump
+// that first goes back to the main loop, which then points it at the block it
+// wanted (jitLink); a branch to an address in a register (ret, br, blr) looks
+// the block up in the table itself. cpu->jitBudget limits how long translated
+// code runs before the main loop gets its turn (other threads, signals).
+//
 // The translations are forgotten (jitFlush) when the program unmaps memory or
 // makes it executable: code there may be new.
 #define _GNU_SOURCE
@@ -35,6 +41,7 @@ enum {
     G_ADR = 21, G_ADD_IMM = 22, G_LOGIC_IMM = 23, G_MOVE_WIDE = 24, G_BITFIELD = 25, G_EXTR = 26,
     G_LOGIC_REG = 27, G_ADD_SHIFTED = 28, G_ADD_EXTENDED = 29, G_CSEL = 31, G_MULTIPLY = 35,
     G_LDR_UIMM = 38, G_LDR_UNSCALED = 39, G_LDR_REG = 40, G_LDR_LITERAL = 41, G_LDP = 42,
+    G_FPSIMD = 43,
 };
 
 static void checkGroups(void)
@@ -47,6 +54,7 @@ static void checkGroups(void)
         {G_BITFIELD, 0xd3400000}, {G_EXTR, 0x93c00000}, {G_LOGIC_REG, 0xaa0003e0}, {G_ADD_SHIFTED, 0x8b000000},
         {G_ADD_EXTENDED, 0x8b206000}, {G_CSEL, 0x9a800000}, {G_MULTIPLY, 0x9b007c00}, {G_LDR_UIMM, 0xf9400000},
         {G_LDR_UNSCALED, 0xf8400000}, {G_LDR_REG, 0xf8606800}, {G_LDR_LITERAL, 0x58000000}, {G_LDP, 0xa9400000},
+        {G_FPSIMD, 0x1e202028} /* fcmp */, {G_FPSIMD, 0x4e20d400} /* fadd v.4s */,
     };
     for (size_t i = 0; i < sizeof samples / sizeof samples[0]; i++) {
         if (classifyInstruction(samples[i].insn) != samples[i].group) {
@@ -190,15 +198,80 @@ static void condition(Asm* a, int cond)
 #undef WITH
 }
 
-// cpu->pc = condition (eax != 0) ? taken : notTaken
-static void branchTo(Asm* a, uint64_t taken, uint64_t notTaken, int cc)
+static void setPc(Asm* a, int host) { opRM(a, 1, 0, 0x89, -1, host, RBX, CPU_FIELD(pc)); }
+
+// ---- leaving a block
+//
+// Every block starts with the same 4 bytes (push rbx; mov rbx, rdi): a jump
+// from another block goes past them, to the block's body.
+#define PROLOGUE_SIZE 4
+
+static void leave(Asm* a)                    // back to the main loop
 {
-    movImm(a, RCX, taken);
-    movImm(a, RDX, notTaken);
-    cmov(a, cc, RDX, RCX);
+    alu(a, 0, ALU_XOR, RAX, RAX);
+    byte(a, 0x5b);                           // pop rbx
+    byte(a, 0xc3);                           // ret
 }
 
-static void setPc(Asm* a, int host) { opRM(a, 1, 0, 0x89, -1, host, RBX, CPU_FIELD(pc)); }
+// A jump forward to a place not written yet: where its rel32 is (NULL if full)
+static uint8_t* jumpForward(Asm* a, int cc)  // cc < 0: jmp, else jcc
+{
+    if (cc < 0) byte(a, 0xe9);
+    else { byte(a, 0x0f); byte(a, (uint8_t)(0x80 + cc)); }
+    uint8_t* at = a->p;
+    dword(a, 0);
+    return a->full ? NULL : at;
+}
+static void landHere(Asm* a, uint8_t* rel)   // the jump at rel goes to the next byte written
+{
+    if (rel && !a->full) {
+        int32_t d = (int32_t)(a->p - (rel + 4));
+        memcpy(rel, &d, 4);
+    }
+}
+
+// jle when cpu->jitBudget <= 0: where its rel32 is
+static uint8_t* budgetGone(Asm* a)
+{
+    opRM(a, 1, 0, 0x83, -1, ALU_CMP, RBX, CPU_FIELD(jitBudget));   // cmp qword [budget], 0
+    byte(a, 0);
+    return jumpForward(a, 0xe);                                       // jle
+}
+
+// pc = target, a constant: a jump that jitLink points at the target's block
+static void exitTo(Asm* a, uint64_t target)
+{
+    uint8_t* tired = budgetGone(a);
+    uint8_t* link = jumpForward(a, -1);      // jmp: to the code below until linked
+    landHere(a, tired);
+    landHere(a, link);
+    movImm(a, RAX, target);
+    setPc(a, RAX);
+    movImm(a, RCX, (uint64_t)(uintptr_t)link);
+    opRM(a, 1, 0, 0x89, -1, RCX, RBX, CPU_FIELD(jitLinkSite));
+    leave(a);
+}
+
+static void exitIndirect(Asm* a);            // pc = rax (below: it needs the table)
+
+// Floating point and SIMD: translated code calls the interpreter's own
+// function (fpsimd.c) for the one instruction and goes on, so they no longer
+// end a block. pc is set for it (pc-relative loads, error messages).
+int executeFpSimd(Cpu* cpu, uint32_t insn);
+_Noreturn void fail(Cpu* cpu, const char* what, uint32_t insn);
+static void jitFpSimd(Cpu* cpu, uint32_t insn, uint64_t pc)
+{
+    cpu->pc = pc;
+    if (!executeFpSimd(cpu, insn)) fail(cpu, (insn & 0x0a000000) == 0x08000000 ? "unknown SIMD load/store" : "unknown instruction", insn);
+}
+static void callFpSimd(Asm* a, uint32_t insn, uint64_t pc)
+{
+    movRR(a, 1, RDI, RBX);                                    // the Cpu
+    movImm(a, RSI, insn);
+    movImm(a, RDX, pc);
+    movImm(a, RAX, (uint64_t)(uintptr_t)jitFpSimd);
+    opRR(a, 0, 0xff, -1, 2, RAX);                             // call rax (the stack is aligned: see translateBlock)
+}
 
 // The shifts of add/sub and logic instructions: rcx = shift(rcx) (shiftValue)
 static void shiftReg(Asm* a, int r, int type, int amount, int sf)
@@ -265,14 +338,18 @@ static int translate(Asm* a, uint64_t pc, uint32_t insn, int emit)
     int rd = (int)field(insn, 4, 0), rn = (int)field(insn, 9, 5), rm = (int)field(insn, 20, 16);
     uint64_t next = pc + 4;
 
-    switch (classifyInstruction(insn)) {
+    int group = classifyInstruction(insn);
+    if (group == G_FPSIMD || (group >= G_LDR_UIMM && group <= G_LDP && (insn & 0x04000000))) {
+        if (emit) callFpSimd(a, insn, pc);
+        return OK;
+    }
+    switch (group) {
     // ---- branches: they end the block
     case G_B: {
         if (!emit) return END;
         uint64_t target = pc + (uint64_t)(sext(field(insn, 25, 0), 26) << 2);
         if (insn & 0x80000000) { movImm(a, RAX, next); setReg64(a, RAX, 30, 0); }   // bl
-        movImm(a, RAX, target);
-        setPc(a, RAX);
+        exitTo(a, target);
         return END;
     }
     case G_BCOND: {
@@ -280,8 +357,10 @@ static int translate(Asm* a, uint64_t pc, uint32_t insn, int emit)
         uint64_t target = pc + (uint64_t)(sext(field(insn, 23, 5), 19) << 2);
         condition(a, (int)(insn & 15));
         testRR(a, 0, RAX, RAX);
-        branchTo(a, target, next, CC_NE);
-        setPc(a, RDX);
+        uint8_t* taken = jumpForward(a, CC_NE);
+        exitTo(a, next);
+        landHere(a, taken);
+        exitTo(a, target);
         return END;
     }
     case G_CBZ: {
@@ -289,8 +368,10 @@ static int translate(Asm* a, uint64_t pc, uint32_t insn, int emit)
         uint64_t target = pc + (uint64_t)(sext(field(insn, 23, 5), 19) << 2);
         getReg64(a, RAX, rd, 0);
         testRR(a, sf, RAX, RAX);
-        branchTo(a, target, next, (insn & 0x01000000) ? CC_NE : CC_E);   // cbnz / cbz
-        setPc(a, RDX);
+        uint8_t* taken = jumpForward(a, (insn & 0x01000000) ? CC_NE : CC_E);   // cbnz / cbz
+        exitTo(a, next);
+        landHere(a, taken);
+        exitTo(a, target);
         return END;
     }
     case G_TBZ: {
@@ -300,20 +381,22 @@ static int translate(Asm* a, uint64_t pc, uint32_t insn, int emit)
         getReg64(a, RAX, rd, 0);
         opRR(a, 1, 0x0f, 0xba, 4, RAX);                       // bt rax, bit: CF = the bit
         byte(a, (uint8_t)bit);
-        branchTo(a, target, next, (insn & 0x01000000) ? CC_B : CC_AE);   // tbnz / tbz
-        setPc(a, RDX);
+        uint8_t* taken = jumpForward(a, (insn & 0x01000000) ? CC_B : CC_AE);   // tbnz / tbz
+        exitTo(a, next);
+        landHere(a, taken);
+        exitTo(a, target);
         return END;
     }
     case G_BR:
         if (!emit) return END;
         getReg64(a, RAX, rn, 0);                              // the target first: blr x30 reads x30
         if (insn & 0x00200000) { movImm(a, RCX, next); setReg64(a, RCX, 30, 0); }   // blr
-        setPc(a, RAX);
+        exitIndirect(a);
         return END;
     case G_RET:
         if (!emit) return END;
         getReg64(a, RAX, rn, 0);
-        setPc(a, RAX);
+        exitIndirect(a);
         return END;
     case G_HINT: case G_BARRIER:                              // nothing to do (as in the interpreter)
         return OK;
@@ -595,7 +678,37 @@ static struct { uint64_t pc; JitFn fn; } table[TABLE_SIZE];
 static uint32_t used[TABLE_SIZE];    // which table entries are in use (to clear them quickly)
 static uint32_t usedCount;
 
-static uint32_t slotFor(uint64_t pc) { return (uint32_t)(((pc >> 2) * 0x9e3779b97f4a7c15ull) >> (64 - TABLE_BITS)); }
+#define SLOT_MULTIPLIER 0x9e3779b97f4a7c15ull
+static uint32_t slotFor(uint64_t pc) { return (uint32_t)(((pc >> 2) * SLOT_MULTIPLIER) >> (64 - TABLE_BITS)); }
+_Static_assert(sizeof table[0] == 16, "exitIndirect reads table entries as 16 bytes: pc, then fn");
+
+// pc = rax: if its block is in the table (at its first slot), straight there
+static void exitIndirect(Asm* a)
+{
+    setPc(a, RAX);
+    uint8_t* tired = budgetGone(a);
+    movRR(a, 1, RCX, RAX);
+    shiftImm(a, 1, SH_SHR, RCX, 2);
+    movImm(a, RDX, SLOT_MULTIPLIER);
+    opRR(a, 1, 0x0f, 0xaf, RCX, RDX);                         // imul rcx, rdx
+    shiftImm(a, 1, SH_SHR, RCX, 64 - TABLE_BITS);
+    shiftImm(a, 1, SH_SHL, RCX, 4);
+    movImm(a, RDX, (uint64_t)(uintptr_t)table);
+    alu(a, 1, ALU_ADD, RCX, RDX);                             // rcx = &table[slot]
+    opRM(a, 1, 0, 0x39, -1, RAX, RCX, 0);                     // cmp [rcx], rax: is it this pc's?
+    uint8_t* other = jumpForward(a, CC_NE);
+    opRM(a, 1, 0, 0x8b, -1, RCX, RCX, 8);                     // rcx = its fn
+    opRR(a, 1, 0x83, -1, ALU_CMP, RCX);                       // cmp rcx, NOT_TRANSLATED
+    byte(a, (uint8_t)(uintptr_t)NOT_TRANSLATED);
+    uint8_t* interpreted = jumpForward(a, CC_E);
+    opRR(a, 1, 0x83, -1, ALU_ADD, RCX);                       // add rcx, PROLOGUE_SIZE
+    byte(a, PROLOGUE_SIZE);
+    opRR(a, 0, 0xff, -1, 4, RCX);                             // jmp rcx
+    landHere(a, tired);
+    landHere(a, other);
+    landHere(a, interpreted);
+    leave(a);
+}
 
 // The 64 KB regions of ARM64 code that have translations: unmapping other
 // memory (which the program's memory allocator does all the time) changes nothing
@@ -643,8 +756,16 @@ static JitFn translateBlock(uint64_t pc)
 {
     Asm a = {code + codeUsed, code + CODE_SIZE, 0};
     uint8_t* start = a.p;
-    byte(&a, 0x53);                                           // push rbx
+    byte(&a, 0x53);                                           // push rbx: also aligns the stack for calls
     movRR(&a, 1, RBX, RDI);                                   // mov rbx, rdi (the Cpu)
+    // the body (other blocks jump here): count the instructions first, a
+    // block always runs to its end
+    opRM(&a, 1, 0, 0x81, -1, ALU_SUB, RBX, CPU_FIELD(jitBudget));   // cpu->jitBudget -= n
+    uint8_t* budgetN = a.p;
+    dword(&a, 0);
+    opRM(&a, 1, 0, 0x81, -1, ALU_ADD, RBX, CPU_FIELD(executed));    // cpu->executed += n
+    uint8_t* executedN = a.p;
+    dword(&a, 0);
     int n = 0, ended = 0;
     uint64_t at = pc;
     while (n < BLOCK_MAX) {
@@ -658,16 +779,10 @@ static JitFn translateBlock(uint64_t pc)
         if (r == END) { ended = 1; break; }
     }
     if (n == 0) return NOT_TRANSLATED;
-    if (!ended) {                                             // the interpreter goes on from here
-        movImm(&a, RAX, at);
-        setPc(&a, RAX);
-    }
-    opRM(&a, 1, 0, 0x81, -1, ALU_ADD, RBX, CPU_FIELD(executed));   // cpu->executed += n
-    dword(&a, (uint32_t)n);
-    movImm(&a, RAX, (uint64_t)n);                             // return n
-    byte(&a, 0x5b);                                           // pop rbx
-    byte(&a, 0xc3);                                           // ret
+    if (!ended) exitTo(&a, at);                               // on from here (the interpreter, or a block)
     if (a.full || !addRegions(pc, at + 4)) return NULL;
+    memcpy(budgetN, &n, 4);
+    memcpy(executedN, &n, 4);
     codeUsed = (size_t)(a.p - code + 15) & ~(size_t)15;
     jitBlocksTranslated++;
     return (JitFn)(void*)start;
@@ -713,4 +828,16 @@ JitFn jitBlock(uint64_t pc)
     table[i].fn = fn;
     used[usedCount++] = i;
     return fn == NOT_TRANSLATED ? NULL : fn;
+}
+
+void jitLink(Cpu* cpu)
+{
+    uint8_t* site = (uint8_t*)(uintptr_t)cpu->jitLinkSite;
+    if (!site) return;
+    cpu->jitLinkSite = 0;
+    uint64_t flushes = jitFlushes;
+    JitFn fn = jitBlock(cpu->pc);
+    if (!fn || flushes != jitFlushes) return;                 // nothing to go to, or the jump is gone
+    int32_t d = (int32_t)((uint8_t*)(void*)fn + PROLOGUE_SIZE - (site + 4));
+    memcpy(site, &d, 4);
 }

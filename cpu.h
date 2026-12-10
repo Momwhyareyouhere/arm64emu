@@ -31,6 +31,8 @@ typedef struct {
     int errnoValue;       // the thread's errno, for __errno()
     uint64_t exclusiveStamp;  // for ldxr/stxr: the lock handover count at the exclusive load (+1, 0 = none)
     int hostStub;         // the host function this thread is in right now, +1 (0 = running ARM64 code)
+    int64_t jitBudget;    // the JIT: instructions translated code may still run before it returns to the main loop
+    uint64_t jitLinkSite; // the JIT: the jump a block left by, to be pointed at the next block (0 = none)
 } Cpu;
 
 // Stops the emulator with a message about an instruction it cannot run
