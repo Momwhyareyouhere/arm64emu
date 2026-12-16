@@ -6,9 +6,9 @@ that it loads, links and calls itself. It was written for
 [apk-launcher](https://github.com/Momwhyareyouhere/apk-launcher), which uses it to run the
 phone (arm64-v8a) engine of an Android app on a PC.
 
-It is an interpreter: it reads each ARM64 instruction, works out what it means
-and does it. Guest memory is the PC's own memory (an ARM64 address is a real
-address), so loads and stores are plain memory accesses.
+It translates ARM64 code into x86-64 code while it runs (a JIT), and interprets
+the instructions the JIT does not know. Guest memory is the PC's own memory (an
+ARM64 address is a real address), so loads and stores are plain memory accesses.
 
 ## What it can do
 
@@ -46,8 +46,9 @@ bits). Every new instruction gets a case in `tests/fptest.c`, with the edge
 cases that matter: saturation, NaN, -0, shifts by the full lane width.
 
 `tests/jittest.c` checks the JIT against the interpreter: 3000 random
-instructions of each kind the JIT translates, with random registers, flags and
-memory, run both ways; registers, flags, memory and the next pc must match.
+instructions of each kind, then 60000 random sequences of them, with random
+registers, flags and memory, run both ways; registers, flags, memory and the
+next pc must match. `tests/native/jittest 60000` runs 20 times as many.
 `make test` also runs the floating point test once with `ARM64EMU_JIT=0`.
 
 ## Using it
@@ -109,24 +110,30 @@ An unknown instruction stops the emulator with its encoding and address.
 
 ## Speed
 
-About 8 times slower than the PC running the same code natively (`make
-bench`: about 360 million ARM64 instructions a second, nearly all of them as
-JIT code). Real programs are slower than that: the Roblox engine in rbxrt ran
-at about 55-60 million with JIT stage 1, with 50 threads taking turns and many
-calls into the PC's libraries.
+About 3.5 times slower than the PC running the same code natively (`make
+bench`, on a Pentium Silver N6000; 9 times before JIT stage 3). Real programs are
+slower than that. The Roblox 2.750 engine in rbxrt on the same PC, signed out:
+the landing page after 18 s and about 33-38 frames a second there (before JIT stage
+3: 38 s and 24), at about 120 million instructions a second.
 
 - **JIT** (`jit.c`). A block of ARM64 code, up to the next branch, is
   translated once into x86-64 code, which then runs instead of the
-  interpreter. It knows the common integer instructions: arithmetic, logic,
-  shifts and bit fields, multiplies, conditional selects, loads and stores,
-  and branches. Floating point and SIMD instructions call the interpreter's
-  own function for that one instruction (`executeFpSimd`) from the translated
-  code, so they don't end a block. A block ends before an instruction it does
-  not know (atomics, system instructions): the interpreter runs that one.
-  The ARM64 registers stay in the `Cpu` struct, so the two can take turns at
-  any instruction. In the engine about 90% of the instructions run as JIT
-  code. Translations are dropped when memory they came from is unmapped or
-  made executable again.
+  interpreter. It knows nearly all integer instructions, and the common
+  floating point and SIMD ones, which become SSE code (up to SSE 4.2). For
+  atomics and the rarer floating point and SIMD instructions the translated
+  code calls the interpreter's own function, so they don't end a block; the same
+  goes for short host functions (`hostCallIsQuick`: `pthread_getspecific`,
+  `strlen`, `memcpy` ...). A block
+  ends before an instruction it does not know (system calls, some system
+  registers): the interpreter runs that one. Translations are dropped when
+  memory they came from is unmapped or made executable again.
+- **Register copies.** Within a block, the 5 general and 12 SIMD registers used
+  last stay in PC registers, so reading them again needs no memory access.
+  Writes always go to the `Cpu` struct too, so it is right at every
+  instruction and the JIT and the interpreter can take turns anywhere.
+- **Condition flags.** A branch or `csel` right after a compare uses the x86
+  flags directly, and flags that are set again before anything reads them are
+  not stored (`flagsLive`).
 - **Block chaining.** A block leaves by a jump that, the first time, goes back
   to the main loop; the loop then points that jump straight at the next block
   (`jitLink`). `ret`, `br` and `blr` look their target up in the block table
@@ -141,9 +148,10 @@ calls into the PC's libraries.
   next instruction (GNU C's labels as values), not one shared `switch`: the
   processor predicts many jumps much better than one.
 
-Next for the JIT: keeping ARM64 registers in x86 registers within a block,
-and translating floating point and SIMD into SSE instead of calling the
-interpreter.
+Next for the JIT: `fmadd`/`fmla` with the PC's FMA instructions where it has
+them, the SIMD instructions that still call the interpreter (max/min, narrowing,
+`ld1`/`st1`, `tbl`), and keeping registers across blocks. Beyond the JIT: the
+global lock, which lets only one thread run ARM64 code at a time.
 
 ## License
 

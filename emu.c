@@ -546,6 +546,107 @@ static __attribute__((noinline)) void everyTurn(Cpu* cpu, uint32_t count)
     if (profileEnabled()) profileSample(cpu);
 }
 
+// ---------------- atomic instructions (for threads)
+//
+// Only one thread runs ARM64 code at a time, so nothing can come between a load
+// and a store: the read-modify-write instructions are just a load, an operation
+// and a store. Shared by the interpreter and translated code (jit.c).
+
+// Group 36: ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
+static void executeExclusive(Cpu* cpu, uint32_t insn)
+{
+    int rd = (int)bits(insn, 4, 0), rn = (int)bits(insn, 9, 5);
+    int size = (int)bits(insn, 31, 30), isLoad = (int)bits(insn, 22, 22);
+    int o2 = (int)bits(insn, 23, 23), o1 = (int)bits(insn, 21, 21);
+    int rs = (int)bits(insn, 20, 16), rt2 = (int)bits(insn, 14, 10);
+    uint64_t addr = getReg(cpu, rn, 1);
+    int bytes = 1 << size;
+    if (o2 == 1 && o1 == 1) {                            // cas, casa, casl, casal: compare and swap
+        uint64_t mask = bytes == 8 ? ~0ull : (1ull << (8 * bytes)) - 1;
+        uint64_t old = load(addr, bytes);
+        if (old == (getReg(cpu, rs, 0) & mask)) store(addr, getReg(cpu, rd, 0), bytes);
+        setReg(cpu, rs, old, 0, size == 3);
+    } else if (o2 == 0 && o1 == 1 && size < 2) {         // casp(a)(l): compare and swap a pair
+        // size 0: two 32-bit words, 1: two 64-bit words. Compares memory with
+        // rs:rs+1; if equal, stores rt:rt+1 (here rd = rt). rs:rs+1 get the old values.
+        if (rt2 != 31 || (rs & 1) || (rd & 1)) fail(cpu, "unknown instruction", insn);
+        int each = size ? 8 : 4;
+        uint64_t mask = each == 8 ? ~0ull : 0xffffffffull;
+        uint64_t old1 = load(addr, each), old2 = load(addr + (uint64_t)each, each);
+        if (old1 == (getReg(cpu, rs, 0) & mask) && old2 == (getReg(cpu, rs + 1, 0) & mask)) {
+            store(addr, getReg(cpu, rd, 0), each);
+            store(addr + (uint64_t)each, getReg(cpu, rd + 1, 0), each);
+        }
+        setReg(cpu, rs, old1, 0, size == 1);
+        setReg(cpu, rs + 1, old2, 0, size == 1);
+    } else if (o2 == 0 && o1 == 1 && size >= 2) {        // ldxp/stxp/ldaxp/stlxp: pairs
+        int each = size == 3 ? 8 : 4;
+        if (isLoad) {
+            setReg(cpu, rd, load(addr, each), 0, 1);
+            setReg(cpu, rt2, load(addr + (uint64_t)each, each), 0, 1);
+            cpu->exclusiveStamp = lockHandovers + 1;
+        } else {
+            int ok = cpu->exclusiveStamp == lockHandovers + 1;
+            if (ok) {
+                store(addr, getReg(cpu, rd, 0), each);
+                store(addr + (uint64_t)each, getReg(cpu, rt2, 0), each);
+            }
+            setReg(cpu, rs, ok ? 0 : 1, 0, 0);           // 0 = the store succeeded
+            cpu->exclusiveStamp = 0;
+        }
+    } else if (o1 == 0) {                                // single register: exclusive or acquire/release
+        // An exclusive store (stxr) only succeeds if no other thread ran since
+        // the exclusive load (ldxr); otherwise it reports 1 and the code retries.
+        if (isLoad) {
+            setReg(cpu, rd, load(addr, bytes), 0, 1);
+            if (o2 == 0) cpu->exclusiveStamp = lockHandovers + 1;
+        } else if (o2 == 0) {
+            int ok = cpu->exclusiveStamp == lockHandovers + 1;
+            if (ok) store(addr, getReg(cpu, rd, 0), bytes);
+            setReg(cpu, rs, ok ? 0 : 1, 0, 0);
+            cpu->exclusiveStamp = 0;
+        } else {
+            store(addr, getReg(cpu, rd, 0), bytes);
+        }
+    } else {
+        fail(cpu, "unknown exclusive instruction", insn);
+    }
+}
+
+// Group 37: ldadd, ldclr, ldeor, ldset, ldsmax, ldsmin, ldumax, ldumin, swp (the "LSE" atomics)
+static void executeLse(Cpu* cpu, uint32_t insn)
+{
+    int rd = (int)bits(insn, 4, 0), rn = (int)bits(insn, 9, 5);
+    int size = (int)bits(insn, 31, 30), opc = (int)bits(insn, 14, 12), isSwap = (int)bits(insn, 15, 15);
+    int rs = (int)bits(insn, 20, 16), bytes = 1 << size, width = 8 * bytes;
+    uint64_t addr = getReg(cpu, rn, 1);
+    uint64_t mask = bytes == 8 ? ~0ull : (1ull << width) - 1;
+    uint64_t old = load(addr, bytes), val = getReg(cpu, rs, 0) & mask, r;
+    if (isSwap) {
+        r = val;
+    } else {
+        int64_t so = signExtend(old, width), sv = signExtend(val, width);
+        switch (opc) {
+        case 0: r = old + val; break;                    // add
+        case 1: r = old & ~val; break;                   // clear bits
+        case 2: r = old ^ val; break;                    // exclusive or
+        case 3: r = old | val; break;                    // set bits
+        case 4: r = so > sv ? old : val; break;          // signed maximum
+        case 5: r = so < sv ? old : val; break;          // signed minimum
+        case 6: r = old > val ? old : val; break;        // unsigned maximum
+        default: r = old < val ? old : val; break;       // unsigned minimum
+        }
+    }
+    store(addr, r, bytes);
+    setReg(cpu, rd, old, 0, size == 3);                  // rd gets the old value (st* forms use xzr)
+}
+
+void executeAtomic(Cpu* cpu, uint32_t insn)
+{
+    if (classifyInstruction(insn) == 36) executeExclusive(cpu, insn);
+    else executeLse(cpu, insn);
+}
+
 // Runs instructions until a function started by callGuest() returns.
 //
 // Translated blocks run first (jit.c); the interpreter takes the instructions
@@ -901,95 +1002,9 @@ static void run(Cpu* cpu)
 
         NEXT();
     }
-    // ---------------- atomic instructions (for threads)
-    //
-    // The emulator runs one thread, so nothing can come between a load and a
-    // store: "exclusive" stores always succeed and the read-modify-write
-    // instructions are just a load, an operation and a store.
-    g36: {   // ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
-        int size = (int)bits(insn, 31, 30), isLoad = (int)bits(insn, 22, 22);
-        int o2 = (int)bits(insn, 23, 23), o1 = (int)bits(insn, 21, 21);
-        int rs = (int)bits(insn, 20, 16), rt2 = (int)bits(insn, 14, 10);
-        uint64_t addr = getReg(cpu, rn, 1);
-        int bytes = 1 << size;
-        if (o2 == 1 && o1 == 1) {                            // cas, casa, casl, casal: compare and swap
-            uint64_t mask = bytes == 8 ? ~0ull : (1ull << (8 * bytes)) - 1;
-            uint64_t old = load(addr, bytes);
-            if (old == (getReg(cpu, rs, 0) & mask)) store(addr, getReg(cpu, rd, 0), bytes);
-            setReg(cpu, rs, old, 0, size == 3);
-        } else if (o2 == 0 && o1 == 1 && size < 2) {         // casp(a)(l): compare and swap a pair
-            // size 0: two 32-bit words, 1: two 64-bit words. Compares memory with
-            // rs:rs+1; if equal, stores rt:rt+1 (here rd = rt). rs:rs+1 get the old values.
-            if (rt2 != 31 || (rs & 1) || (rd & 1)) fail(cpu, "unknown instruction", insn);
-            int each = size ? 8 : 4;
-            uint64_t mask = each == 8 ? ~0ull : 0xffffffffull;
-            uint64_t old1 = load(addr, each), old2 = load(addr + (uint64_t)each, each);
-            if (old1 == (getReg(cpu, rs, 0) & mask) && old2 == (getReg(cpu, rs + 1, 0) & mask)) {
-                store(addr, getReg(cpu, rd, 0), each);
-                store(addr + (uint64_t)each, getReg(cpu, rd + 1, 0), each);
-            }
-            setReg(cpu, rs, old1, 0, size == 1);
-            setReg(cpu, rs + 1, old2, 0, size == 1);
-        } else if (o2 == 0 && o1 == 1 && size >= 2) {        // ldxp/stxp/ldaxp/stlxp: pairs
-            int each = size == 3 ? 8 : 4;
-            if (isLoad) {
-                setReg(cpu, rd, load(addr, each), 0, 1);
-                setReg(cpu, rt2, load(addr + (uint64_t)each, each), 0, 1);
-                cpu->exclusiveStamp = lockHandovers + 1;
-            } else {
-                int ok = cpu->exclusiveStamp == lockHandovers + 1;
-                if (ok) {
-                    store(addr, getReg(cpu, rd, 0), each);
-                    store(addr + (uint64_t)each, getReg(cpu, rt2, 0), each);
-                }
-                setReg(cpu, rs, ok ? 0 : 1, 0, 0);           // 0 = the store succeeded
-                cpu->exclusiveStamp = 0;
-            }
-        } else if (o1 == 0) {                                // single register: exclusive or acquire/release
-            // An exclusive store (stxr) only succeeds if no other thread ran since
-            // the exclusive load (ldxr); otherwise it reports 1 and the code retries.
-            if (isLoad) {
-                setReg(cpu, rd, load(addr, bytes), 0, 1);
-                if (o2 == 0) cpu->exclusiveStamp = lockHandovers + 1;
-            } else if (o2 == 0) {
-                int ok = cpu->exclusiveStamp == lockHandovers + 1;
-                if (ok) store(addr, getReg(cpu, rd, 0), bytes);
-                setReg(cpu, rs, ok ? 0 : 1, 0, 0);
-                cpu->exclusiveStamp = 0;
-            } else {
-                store(addr, getReg(cpu, rd, 0), bytes);
-            }
-        } else {
-            fail(cpu, "unknown exclusive instruction", insn);
-        }
-        NEXT();
-    }
-    g37: {
-        // ldadd, ldclr, ldeor, ldset, ldsmax, ldsmin, ldumax, ldumin, swp (the "LSE" atomics)
-        int size = (int)bits(insn, 31, 30), opc = (int)bits(insn, 14, 12), isSwap = (int)bits(insn, 15, 15);
-        int rs = (int)bits(insn, 20, 16), bytes = 1 << size, width = 8 * bytes;
-        uint64_t addr = getReg(cpu, rn, 1);
-        uint64_t mask = bytes == 8 ? ~0ull : (1ull << width) - 1;
-        uint64_t old = load(addr, bytes), val = getReg(cpu, rs, 0) & mask, r;
-        if (isSwap) {
-            r = val;
-        } else {
-            int64_t so = signExtend(old, width), sv = signExtend(val, width);
-            switch (opc) {
-            case 0: r = old + val; break;                    // add
-            case 1: r = old & ~val; break;                   // clear bits
-            case 2: r = old ^ val; break;                    // exclusive or
-            case 3: r = old | val; break;                    // set bits
-            case 4: r = so > sv ? old : val; break;          // signed maximum
-            case 5: r = so < sv ? old : val; break;          // signed minimum
-            case 6: r = old > val ? old : val; break;        // unsigned maximum
-            default: r = old < val ? old : val; break;       // unsigned minimum
-            }
-        }
-        store(addr, r, bytes);
-        setReg(cpu, rd, old, 0, size == 3);                  // rd gets the old value (st* forms use xzr)
-        NEXT();
-    }
+    // ---------------- atomic instructions (executeAtomic)
+    g36: { executeExclusive(cpu, insn); NEXT(); }
+    g37: { executeLse(cpu, insn); NEXT(); }
     // ---------------- loads and stores
     g38: {   // ldr/str with an unsigned offset
         if (insn & 0x04000000) { if (!executeFpSimd(cpu, insn)) fail(cpu, "unknown SIMD load/store", insn); cpu->pc = next; DONE(); }

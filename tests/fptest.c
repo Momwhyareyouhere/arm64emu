@@ -530,6 +530,29 @@ void _start(void)
         line("sqrdmulh scalar by element", (unsigned short)sc, 4);
     }
 
+    // The four fused multiply-adds: which of the product and the addend is negated
+    {
+        static volatile double vm[3] = {3, 5, 2};
+        static volatile float vs[3] = {3, 5, 2};
+        double n = vm[0], m = vm[1], a = vm[2], r[4];
+        float sn = vs[0], sm = vs[1], sa = vs[2], s[4];
+#if defined(__aarch64__)
+        __asm__("fmadd %d0, %d1, %d2, %d3" : "=w"(r[0]) : "w"(n), "w"(m), "w"(a));
+        __asm__("fmsub %d0, %d1, %d2, %d3" : "=w"(r[1]) : "w"(n), "w"(m), "w"(a));
+        __asm__("fnmadd %d0, %d1, %d2, %d3" : "=w"(r[2]) : "w"(n), "w"(m), "w"(a));
+        __asm__("fnmsub %d0, %d1, %d2, %d3" : "=w"(r[3]) : "w"(n), "w"(m), "w"(a));
+        __asm__("fmadd %s0, %s1, %s2, %s3" : "=w"(s[0]) : "w"(sn), "w"(sm), "w"(sa));
+        __asm__("fmsub %s0, %s1, %s2, %s3" : "=w"(s[1]) : "w"(sn), "w"(sm), "w"(sa));
+        __asm__("fnmadd %s0, %s1, %s2, %s3" : "=w"(s[2]) : "w"(sn), "w"(sm), "w"(sa));
+        __asm__("fnmsub %s0, %s1, %s2, %s3" : "=w"(s[3]) : "w"(sn), "w"(sm), "w"(sa));
+#else
+        r[0] = a + n * m; r[1] = a - n * m; r[2] = -a - n * m; r[3] = -a + n * m;       // exact: no rounding
+        s[0] = sa + sn * sm; s[1] = sa - sn * sm; s[2] = -sa - sn * sm; s[3] = -sa + sn * sm;
+#endif
+        static const char* const names[4] = {"fmadd", "fmsub", "fnmadd", "fnmsub"};
+        for (int i = 0; i < 4; i++) { line(names[i], dbits(r[i]), 16); line(names[i], fbits(s[i]), 8); }
+    }
+
     print("done\n");
     syscall3(SYS_EXIT, 0, 0, 0);
     for (;;) {}

@@ -88,6 +88,11 @@ void systemCall(Cpu* cpu);
 
 // Floating point and SIMD (fpsimd.c): returns 1 if it handled the instruction
 int executeFpSimd(Cpu* cpu, uint32_t insn);
+float fusedMulAdd(float x, float y, float z);   // fmaf(), but quick on PCs without FMA instructions
+uint64_t expandSimdImm(int op, int cmode, int imm8);   // the constant of movi, mvni, fmov (vector)
+
+// Atomic instructions, groups 36 and 37 (emu.c)
+void executeAtomic(Cpu* cpu, uint32_t insn);
 
 // ---- running ARM64 functions from C (emu.c)
 // Calls the ARM64 function at `fn` with up to 8 integer arguments and runs it
@@ -125,3 +130,4 @@ void hostStubSet(int stub, int kind, uint64_t value);   // what stub number `stu
 int hostIsThreadFunction(int index);          // index from hostFunctionIndex() is a threads.c function
 int hostKeepsName(const char* name);          // with an embedding program: still use the emulator's version
 void hostCall(Cpu* cpu, int stub);            // runs the host function behind a stub
+int hostCallIsQuick(int stub);                // translated code may call it without leaving its block

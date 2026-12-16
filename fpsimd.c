@@ -78,6 +78,15 @@ static void setScalarBits(Cpu* cpu, int r, uint64_t v, int bytes)
 static uint32_t floatToBits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static uint64_t doubleToBits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
 
+// a + b and a * b. When both are NaN the result is the first one's (ARM's rule,
+// and SSE's), but a C compiler may swap the two: hence the instructions themselves.
+#define SSE_OPERATION(name, type, instruction) \
+    static inline type name(type a, type b) { __asm__(instruction " %1, %0" : "+x"(a) : "x"(b)); return a; }
+SSE_OPERATION(addS, float, "addss")
+SSE_OPERATION(addD, double, "addsd")
+SSE_OPERATION(mulS, float, "mulss")
+SSE_OPERATION(mulD, double, "mulsd")
+
 // FCMP's result as condition flags: less = N, equal = ZC, greater = C, unordered (NaN) = CV
 static void compareFlags(Cpu* cpu, double a, double b)
 {
@@ -112,6 +121,24 @@ static double armMinNum(double a, double b)
     if (isnan(a) && !isnan(b)) return b;
     if (isnan(b) && !isnan(a)) return a;
     return armMin(a, b);
+}
+
+// x * y + z with one rounding, as fmaf(). The C library's fmaf() is slow on PCs
+// without FMA instructions; this does it in doubles: the product is exact there,
+// and the sum is rounded "to odd" (if it was not exact, its last bit becomes 1),
+// which keeps the final rounding to float from rounding a second time.
+float fusedMulAdd(float x, float y, float z)
+{
+    double p = (double)x * y, s = p + z;
+    if (!isfinite(s)) return fmaf(x, y, z);                  // infinities and NaN: the library's rules
+    double zPart = s - p, error = (p - (s - zPart)) + (z - zPart);   // s + error is the exact sum
+    if (error != 0) {
+        uint64_t u;
+        memcpy(&u, &s, 8);
+        if (!(u & 1)) u += (error > 0) == (s > 0) ? 1 : -1ull;   // towards the exact sum
+        memcpy(&s, &u, 8);
+    }
+    return (float)s;
 }
 
 // Rounding modes used by conversions and frint*: nearest-even, +infinity, -infinity, zero, away from zero
@@ -453,30 +480,30 @@ static int scalarFloat(Cpu* cpu, uint32_t insn)
         if (type == 0) {
             float a = getS(cpu, rn), b = getS(cpu, rm), r;
             switch (opcode) {
-            case 0: r = a * b; break;
+            case 0: r = mulS(a, b); break;
             case 1: r = a / b; break;
-            case 2: r = a + b; break;
+            case 2: r = addS(a, b); break;
             case 3: r = a - b; break;
             case 4: r = (float)armMax(a, b); break;
             case 5: r = (float)armMin(a, b); break;
             case 6: r = (float)armMaxNum(a, b); break;
             case 7: r = (float)armMinNum(a, b); break;
-            case 8: r = -(a * b); break;
+            case 8: r = -mulS(a, b); break;
             default: return 0;
             }
             setS(cpu, rd, r);
         } else {
             double a = getD(cpu, rn), b = getD(cpu, rm), r;
             switch (opcode) {
-            case 0: r = a * b; break;
+            case 0: r = mulD(a, b); break;
             case 1: r = a / b; break;
-            case 2: r = a + b; break;
+            case 2: r = addD(a, b); break;
             case 3: r = a - b; break;
             case 4: r = armMax(a, b); break;
             case 5: r = armMin(a, b); break;
             case 6: r = armMaxNum(a, b); break;
             case 7: r = armMinNum(a, b); break;
-            case 8: r = -(a * b); break;
+            case 8: r = -mulD(a, b); break;
             default: return 0;
             }
             setD(cpu, rd, r);
@@ -493,12 +520,12 @@ static int scalarFloat(Cpu* cpu, uint32_t insn)
         int o1 = (int)bits(insn, 21, 21), o0 = (int)bits(insn, 15, 15), ra = (int)bits(insn, 14, 10);
         if (type == 0) {
             float n = getS(cpu, rn), m = getS(cpu, rm), a = getS(cpu, ra);
-            if (o0) n = -n;
+            if (o0 != o1) n = -n;                            // fmsub, fnmadd
             if (o1) a = -a;
-            setS(cpu, rd, fmaf(n, m, a));
+            setS(cpu, rd, fusedMulAdd(n, m, a));
         } else {
             double n = getD(cpu, rn), m = getD(cpu, rm), a = getD(cpu, ra);
-            if (o0) n = -n;
+            if (o0 != o1) n = -n;                            // fmsub, fnmadd
             if (o1) a = -a;
             setD(cpu, rd, fma(n, m, a));
         }
@@ -510,7 +537,7 @@ static int scalarFloat(Cpu* cpu, uint32_t insn)
 // --------------------------------------------------------------------- SIMD
 
 // The constants of movi/mvni/orr/bic/fmov (vector, immediate): AdvSIMDExpandImm
-static uint64_t expandSimdImm(int op, int cmode, int imm8)
+uint64_t expandSimdImm(int op, int cmode, int imm8)
 {
     uint64_t i = (uint64_t)imm8;
     switch (cmode >> 1) {
@@ -545,13 +572,14 @@ static void setLaneFloat(Vreg* v, int i, int dbl, double x)
 }
 
 // Saturating add/subtract, for sqadd/uqadd/sqsub/uqsub
-static uint64_t saturate(int64_t signedValue, uint64_t unsignedValue, int isUnsigned, int esize, int isSub)
+// (128-bit: the sum of two 64-bit lanes does not fit in 64)
+static uint64_t saturate(__int128 signedValue, unsigned __int128 unsignedValue, int isUnsigned, int esize, int isSub)
 {
     if (isUnsigned) {
         uint64_t max = laneMask(esize);
         (void)signedValue;
-        if (isSub) return (int64_t)unsignedValue < 0 ? 0 : unsignedValue;
-        return unsignedValue > max ? max : unsignedValue;
+        if (isSub) return (__int128)unsignedValue < 0 ? 0 : (uint64_t)unsignedValue;
+        return unsignedValue > max ? max : (uint64_t)unsignedValue;
     }
     int64_t max = (int64_t)(laneMask(esize) >> 1), min = -max - 1;
     if (signedValue > max) signedValue = max;
@@ -647,8 +675,14 @@ static uint64_t frsqrteBits(uint64_t raw, int dbl)
 static double recipStep(double x, double y, int dbl, int sqrtStep)
 {
     if ((isinf(x) && y == 0) || (x == 0 && isinf(y))) return sqrtStep ? 1.5 : 2.0;
-    if (sqrtStep) return dbl ? fma(-x, y, 3.0) / 2 : (double)(fmaf(-(float)x, (float)y, 3.0f) / 2);
-    return dbl ? fma(-x, y, 2.0) : (double)fmaf(-(float)x, (float)y, 2.0f);
+    if (sqrtStep) {
+        // halving first when 3 - x*y alone would be too big (one of them is then big enough to halve exactly)
+        double r = dbl ? fma(-x, y, 3.0) / 2 : (double)(fusedMulAdd(-(float)x, (float)y, 3.0f) / 2);
+        if (!isinf(r) || isinf(x) || isinf(y)) return r;
+        if (fabs(x) < fabs(y)) { double t = x; x = y; y = t; }
+        return dbl ? fma(-x / 2, y, 1.5) : (double)fusedMulAdd(-(float)x / 2, (float)y, 1.5f);
+    }
+    return dbl ? fma(-x, y, 2.0) : (double)fusedMulAdd(-(float)x, (float)y, 2.0f);
 }
 
 static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
@@ -670,15 +704,15 @@ static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
             uint64_t all = laneMask(dbl ? 64 : 32);
             int key = (u << 6) | (a << 5) | opcode;
             switch (key) {
-            case (0 << 6) | (0 << 5) | 0x1a: z = dbl ? x + y : (double)((float)x + (float)y); break;   // fadd
+            case (0 << 6) | (0 << 5) | 0x1a: z = dbl ? addD(x, y) : (double)addS((float)x, (float)y); break;   // fadd
             case (0 << 6) | (1 << 5) | 0x1a: z = dbl ? x - y : (double)((float)x - (float)y); break;   // fsub
-            case (1 << 6) | (0 << 5) | 0x1b: z = dbl ? x * y : (double)((float)x * (float)y); break;   // fmul
+            case (1 << 6) | (0 << 5) | 0x1b: z = dbl ? mulD(x, y) : (double)mulS((float)x, (float)y); break;   // fmul
             case (1 << 6) | (0 << 5) | 0x1f: z = dbl ? x / y : (double)((float)x / (float)y); break;   // fdiv
             case (0 << 6) | (0 << 5) | 0x19:                                                          // fmla
-                z = dbl ? fma(x, y, laneFloat(&cpu->vr[rd], i, 1)) : (double)fmaf((float)x, (float)y, (float)laneFloat(&cpu->vr[rd], i, 0));
+                z = dbl ? fma(x, y, laneFloat(&cpu->vr[rd], i, 1)) : (double)fusedMulAdd((float)x, (float)y, (float)laneFloat(&cpu->vr[rd], i, 0));
                 break;
             case (0 << 6) | (1 << 5) | 0x19:                                                          // fmls
-                z = dbl ? fma(-x, y, laneFloat(&cpu->vr[rd], i, 1)) : (double)fmaf(-(float)x, (float)y, (float)laneFloat(&cpu->vr[rd], i, 0));
+                z = dbl ? fma(-x, y, laneFloat(&cpu->vr[rd], i, 1)) : (double)fusedMulAdd(-(float)x, (float)y, (float)laneFloat(&cpu->vr[rd], i, 0));
                 break;
             case (0 << 6) | (0 << 5) | 0x1f: z = recipStep(x, y, dbl, 0); break;                      // frecps
             case (0 << 6) | (1 << 5) | 0x1f: z = recipStep(x, y, dbl, 1); break;                      // frsqrts
@@ -697,6 +731,7 @@ static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
                 else z = dbl ? x * y : (double)((float)x * (float)y);
                 break;
             case (1 << 6) | (0 << 5) | 0x1a: {                                                         // faddp
+                if (scalar) return 0;
                 int half = lanes / 2;
                 const Vreg* src = i < half ? n : m;
                 int j = (i % half) * 2;
@@ -776,9 +811,9 @@ static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
             z = (uint64_t)hi;
             break;
         }
-        case 0x01: z = saturate(sx + sy, x + y, 0, esize, 0); break;      // sqadd
-        case 0x21: z = saturate(0, x + y, 1, esize, 0); break;            // uqadd
-        case 0x05: z = saturate(sx - sy, x - y, 0, esize, 1); break;      // sqsub
+        case 0x01: z = saturate((__int128)sx + sy, 0, 0, esize, 0); break;      // sqadd
+        case 0x21: z = saturate(0, (unsigned __int128)x + y, 1, esize, 0); break;            // uqadd
+        case 0x05: z = saturate((__int128)sx - sy, 0, 0, esize, 1); break;      // sqsub
         case 0x25: z = x < y ? 0 : x - y; break;                          // uqsub
         case 0x08: case 0x28: {                                           // sshl, ushl: shift by a signed amount
             int sh = (int)(int8_t)(y & 0xff);
@@ -788,6 +823,7 @@ static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
             break;
         }
         case 0x17: case 0x14: case 0x34: case 0x15: case 0x35: {          // addp, smaxp, umaxp, sminp, uminp
+            if (scalar) return 0;
             int half = lanes / 2;
             const Vreg* src = i < half ? n : m;
             int j = (i % half) * 2;
@@ -1228,6 +1264,7 @@ static int simdThreeDiff(Cpu* cpu, uint32_t insn)
         for (int i = 0; i < lanes; i++) {
             uint64_t a = getLane(n, i, wide), b = getLane(m, i, wide);
             uint64_t v = opcode == 4 ? a + b : a - b;
+            if (u) v += 1ull << (esize - 1);                 // raddhn, rsubhn: rounded
             setLane(&out, half + i, esize, (v & laneMask(wide)) >> esize);
         }
         if (!q) out.d[1] = 0;
@@ -1277,10 +1314,10 @@ static int simdByElement(Cpu* cpu, uint32_t insn, int scalar)
         int lanes = scalar ? 1 : (q ? 128 : 64) / (dbl ? 64 : 32);
         for (int i = 0; i < lanes; i++) {
             double x = laneFloat(n, i, dbl), acc = laneFloat(&cpu->vr[rd], i, dbl), z;
-            if (dbl) z = opcode == 9 ? x * e : fma(opcode == 5 ? -x : x, e, acc);
+            if (dbl) z = opcode == 9 ? mulD(x, e) : fma(opcode == 5 ? -x : x, e, acc);
             else {
                 float fx = (float)x, fe = (float)e, fa = (float)acc;
-                z = opcode == 9 ? (double)(fx * fe) : (double)fmaf(opcode == 5 ? -fx : fx, fe, fa);
+                z = opcode == 9 ? (double)mulS(fx, fe) : (double)fusedMulAdd(opcode == 5 ? -fx : fx, fe, fa);
             }
             setLaneFloat(&r, i, dbl, z);
         }
@@ -1351,6 +1388,7 @@ int executeFpSimd(Cpu* cpu, uint32_t insn)
     if ((insn & 0x9ff80400) == 0x0f000400) {                 // movi, mvni, orr, bic, fmov (vector, immediate)
         int q = (int)bits(insn, 30, 30), op = (int)bits(insn, 29, 29), cmode = (int)bits(insn, 15, 12);
         int imm8 = (int)((bits(insn, 18, 16) << 5) | bits(insn, 9, 5));
+        if (bits(insn, 11, 11)) return 0;                    // fmov v.8h: half precision
         uint64_t imm = expandSimdImm(op, cmode, imm8);
         Vreg r = cpu->vr[rd];
         int isShifted32 = (cmode & 8) == 0, isShifted16 = (cmode & 0xc) == 8;
@@ -1372,6 +1410,7 @@ int executeFpSimd(Cpu* cpu, uint32_t insn)
     if ((insn & 0xbf208c00) == 0x0e000800) return simdPermute(cpu, insn);
     if ((insn & 0xbfe08400) == 0x2e000000) {                 // ext: bytes from the joined pair n:m
         int q = (int)bits(insn, 30, 30), pos = (int)bits(insn, 14, 11), len = q ? 16 : 8;
+        if (pos >= len) return 0;
         uint8_t joined[32];
         memcpy(joined, cpu->vr[rn].b, (size_t)len);
         memcpy(joined + len, cpu->vr[rm].b, (size_t)len);

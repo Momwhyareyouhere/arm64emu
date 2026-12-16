@@ -1007,6 +1007,21 @@ static int forwardToProgram(Cpu* cpu, const char* name)
 
 static void hostCallInner(Cpu* cpu, int stub);
 
+// Whether translated code may call this stub's function itself, in the middle of
+// a block: short functions of the emulator that never wait, never run ARM64
+// code and leave pc alone. They are most of the calls real programs make.
+int hostCallIsQuick(int stub)
+{
+    static const char* const quick[] = {
+        "pthread_getspecific", "pthread_self", "__errno", "clock_gettime", "strlen", "strcmp", "strncmp", "strchr", "strrchr",
+        "memcmp", "memchr", "memcpy", "memmove", "memset",
+    };
+    if (stubKind[stub] != STUB_HOST) return 0;
+    const char* name = stubName(stub);
+    for (size_t i = 0; i < sizeof quick / sizeof quick[0]; i++) if (strcmp(name, quick[i]) == 0) return 1;
+    return 0;
+}
+
 // Remembers which host function the thread is in (for a64_dump_threads); a
 // callback can run ARM64 code that makes host calls of its own, hence the save.
 void hostCall(Cpu* cpu, int stub)
