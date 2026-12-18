@@ -88,6 +88,34 @@ static void dlTests(void)
     printf("dlsym of a missing name: %d\n", dlsym(h, "no_such_function_here") == 0);
 }
 
+// setjmp/longjmp: a jump out of nested calls back to setjmp, which then
+// returns the value given (1 for 0), with the callee-saved registers restored
+typedef long JmpBuf[32];
+int setjmp(JmpBuf b);
+void longjmp(JmpBuf b, int v) __attribute__((noreturn));
+unsigned long strlcpy(char* dst, const char* src, unsigned long size);
+static JmpBuf jumpBack;
+static __attribute__((noinline)) void jumpFrom(int depth, int v)
+{
+    if (depth == 0) longjmp(jumpBack, v);
+    jumpFrom(depth - 1, v);
+    printf("not reached\n");
+}
+static __attribute__((noinline)) void jumpTests(long n)
+{
+    volatile int rounds = 0;
+    long kept = n * 3;                 // lives in a callee-saved register
+    double keptD = (double)n / 4;      // and in d8-d15
+    int r = setjmp(jumpBack);
+    rounds++;
+    if (r == 0) jumpFrom(5, 7);
+    else if (r == 7) jumpFrom(2, 0);
+    printf("setjmp: last value %d after %d rounds, kept %ld %.2f\n", r, rounds, kept, keptD);
+    char small[6];
+    unsigned long need = strlcpy(small, "truncated text", sizeof small);
+    printf("strlcpy: \"%s\" needs %lu\n", small, need);
+}
+
 long demo_main(long n)
 {
     printf("%s (started = %d)\n", greeting, started);
@@ -121,5 +149,6 @@ long demo_main(long n)
            sqrt(2.0), sin(1.0), pow(2.0, 0.5), (double)cosf(1.0f));
 
     dlTests();
+    jumpTests(n);
     return n * 1000 + helper_counter;
 }

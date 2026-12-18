@@ -329,6 +329,15 @@ static void h_android_log_print(Cpu* cpu)   // __android_log_print(priority, tag
     RET(1);
     free(s);
 }
+static void h_android_log_vprint(Cpu* cpu)  // __android_log_vprint(priority, tag, fmt, va_list)
+{
+    static const char* level = "??VDIWEF";
+    char* s = formatFromList(cpu, 2, 3);
+    int prio = (int)X(0);
+    fprintf(stdout, "%c/%s: %s\n", prio >= 0 && prio < 8 ? level[prio] : '?', STR(1) ? STR(1) : "", s);
+    RET(1);
+    free(s);
+}
 static void h_android_log_write(Cpu* cpu)   // __android_log_write(priority, tag, text)
 {
     static const char* level = "??VDIWEF";
@@ -786,11 +795,61 @@ static void h_bsearch(Cpu* cpu)
     RET(0);
 }
 
+// setjmp/longjmp: the registers a function must keep (x19-x30, sp, d8-d15) go
+// into the jmp_buf (bionic's has 32 words; this uses 21). The stub's "ret"
+// then returns to x30: after setjmp to its caller, after longjmp to the caller
+// of the setjmp that filled the buffer, which sees the value given (1 for 0).
+// The signal mask (sigsetjmp) is not kept: the emulator delivers no signals.
+static void h_setjmp(Cpu* cpu)
+{
+    uint64_t* b = PTR(0);
+    for (int i = 0; i < 12; i++) b[i] = cpu->x[19 + i];
+    b[12] = cpu->sp;
+    for (int i = 0; i < 8; i++) b[13 + i] = cpu->vr[8 + i].d[0];
+    RET(0);
+}
+static void h_longjmp(Cpu* cpu)
+{
+    const uint64_t* b = PTR(0);
+    uint32_t v = (uint32_t)X(1);
+    for (int i = 0; i < 12; i++) cpu->x[19 + i] = b[i];
+    cpu->sp = b[12];
+    for (int i = 0; i < 8; i++) cpu->vr[8 + i].d[0] = b[13 + i];
+    RET(v ? v : 1);
+}
+
+// strlcpy, strlcat (BSD, bionic): copy what fits, always end with a 0, give
+// the length the whole result would have
+static void h_strlcpy(Cpu* cpu)
+{
+    char* d = PTR(0);
+    const char* s = STR(1);
+    size_t n = X(2), len = strlen(s);
+    if (n) {
+        size_t c = len < n - 1 ? len : n - 1;
+        memcpy(d, s, c);
+        d[c] = 0;
+    }
+    RET(len);
+}
+static void h_strlcat(Cpu* cpu)
+{
+    char* d = PTR(0);
+    const char* s = STR(1);
+    size_t n = X(2), dl = strnlen(d, n), sl = strlen(s);
+    if (dl < n) {
+        size_t c = sl < n - dl - 1 ? sl : n - dl - 1;
+        memcpy(d + dl, s, c);
+        d[dl + c] = 0;
+    }
+    RET(dl + sl);
+}
+
 // ------------------------------------------------------------------- table
 
 static const struct { const char* name; HostFn fn; } table[] = {
     {"printf", h_printf}, {"snprintf", h_snprintf}, {"sprintf", h_sprintf},
-    {"__android_log_print", h_android_log_print}, {"__android_log_write", h_android_log_write},
+    {"__android_log_print", h_android_log_print}, {"__android_log_vprint", h_android_log_vprint}, {"__android_log_write", h_android_log_write},
     {"puts", h_puts}, {"putchar", h_putchar}, {"fflush", h_fflush_file},
     {"fprintf", h_fprintf}, {"vfprintf", h_vfprintf}, {"vsnprintf", h_vsnprintf}, {"__vsnprintf_chk", h_vsnprintf_chk},
     {"vasprintf", h_vasprintf}, {"fputs", h_fputs}, {"fputc", h_fputc}, {"fwrite", h_fwrite},
@@ -798,6 +857,9 @@ static const struct { const char* name; HostFn fn; } table[] = {
     {"strlen", h_strlen}, {"strcmp", h_strcmp}, {"strncmp", h_strncmp}, {"strcpy", h_strcpy},
     {"strncpy", h_strncpy}, {"strcat", h_strcat}, {"strchr", h_strchr}, {"strrchr", h_strrchr},
     {"strstr", h_strstr}, {"strdup", h_strdup},
+    {"setjmp", h_setjmp}, {"_setjmp", h_setjmp}, {"sigsetjmp", h_setjmp},
+    {"longjmp", h_longjmp}, {"_longjmp", h_longjmp}, {"siglongjmp", h_longjmp},
+    {"strlcpy", h_strlcpy}, {"strlcat", h_strlcat},
     {"memcpy", h_memcpy}, {"memmove", h_memmove}, {"memset", h_memset}, {"memcmp", h_memcmp}, {"memchr", h_memchr},
     {"__memcpy_chk", h_memcpy}, {"__memset_chk", h_memset}, {"__memmove_chk", h_memmove},
     {"__strlen_chk", h_strlen},
@@ -922,9 +984,10 @@ uint64_t hostDataAddress(const char* name)
 // and processor-feature answers only fit ARM64 in the emulator's version.
 static const char* keptNames[] = {
     "printf", "fprintf", "vfprintf", "snprintf", "sprintf", "vsnprintf", "__vsnprintf_chk", "vasprintf",
-    "__android_log_print", "syscall", "puts", "putchar", "fputs", "fputc", "fwrite", "__fwrite_chk",
+    "__android_log_print", "__android_log_vprint", "syscall", "puts", "putchar", "fputs", "fputc", "fwrite", "__fwrite_chk",
     "fflush", "setvbuf", "stdin", "stdout", "stderr", "__sF", "qsort", "bsearch", "getauxval",
-    "dl_iterate_phdr", "dladdr", "dlopen", "dlsym", "dlerror", "dlclose", "__errno", "__errno_location", NULL,
+    "dl_iterate_phdr", "dladdr", "dlopen", "dlsym", "dlerror", "dlclose", "__errno", "__errno_location",
+    "setjmp", "_setjmp", "sigsetjmp", "longjmp", "_longjmp", "siglongjmp", NULL,
 };
 // Pure functions: they only touch their arguments (or read the clock) and never wait, so the
 // emulator's version (the PC's optimized C library) gives the same answer
@@ -935,7 +998,7 @@ static const char* keptNames[] = {
 static const char* pureNames[] = {
     "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strchr", "strrchr",
     "strstr", "strcpy", "strncpy", "strcat", "strncat", "strdup", "memchr", "memrchr", "memcmp",
-    "memcpy", "memmove", "memset", "bcmp", "bzero", "clock_gettime", "gettimeofday", NULL,
+    "memcpy", "memmove", "memset", "bcmp", "bzero", "clock_gettime", "gettimeofday", "strlcpy", "strlcat", NULL,
 };
 int hostKeepsName(const char* name)
 {

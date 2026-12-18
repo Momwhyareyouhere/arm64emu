@@ -259,6 +259,7 @@ void systemCall(Cpu* cpu)
     }
     case 113: r = syscall(SYS_clock_gettime, x[0], x[1]); break;    // clock_gettime
     case 124: r = 0; break;                                         // sched_yield
+    case 122: r = 0; break;                                         // sched_setaffinity: only a hint
     case 135: r = 0; break;                                         // rt_sigprocmask
     case 134: r = 0; break;                                         // rt_sigaction
     case 222: r = syscall(SYS_mmap, x[0], x[1], x[2], x[3], x[4], x[5]); break;
