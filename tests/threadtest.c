@@ -20,6 +20,9 @@ int pthread_setspecific(unsigned key, const void* value);
 void* pthread_getspecific(unsigned key);
 int pthread_once(int* once, void (*fn)(void));
 int printf(const char* fmt, ...);
+struct timespec { long tv_sec, tv_nsec; };
+int clock_gettime(int clock, struct timespec* t);
+long syscall(long number, ...);
 
 #define THREADS 4
 #define ROUNDS 20000
@@ -74,6 +77,28 @@ static void* consumer(void* arg)
     return 0;
 }
 
+// futex timeouts: FUTEX_WAIT takes a duration, FUTEX_WAIT_BITSET a point in time
+// (monotonic, or real time with FUTEX_CLOCK_REALTIME). Nobody wakes these waits.
+#ifdef __aarch64__
+#define SYS_FUTEX 98
+#else
+#define SYS_FUTEX 202
+#endif
+static long nowMs(int clock) { struct timespec t; clock_gettime(clock, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static void futexTimeout(const char* what, int op, int clock, long ms)
+{
+    static int word;
+    struct timespec t = {0, 0};
+    if (clock >= 0) clock_gettime(clock, &t);         // a point in time
+    long ns = t.tv_sec * 1000000000 + t.tv_nsec + ms * 1000000;
+    t.tv_sec = ns / 1000000000;
+    t.tv_nsec = ns % 1000000000;
+    long start = nowMs(1);
+    long r = syscall(SYS_FUTEX, &word, op, 0, &t, (void*)0, 0xffffffffu);
+    long took = nowMs(1) - start, atLeast = ms > 0 ? ms - 5 : 0;
+    printf("futex, %s: returned %ld, %s\n", what, r, took < atLeast ? "too early" : took > ms + 5000 ? "too late" : "in time");
+}
+
 long thread_main(long n)
 {
     (void)n;
@@ -115,5 +140,9 @@ long thread_main(long n)
     pthread_mutex_unlock(&lock);
     for (int i = 0; i < 3; i++) pthread_join(c[i], 0);
     printf("queue: produced %ld, consumed %ld\n", produced, consumedSum);
+    futexTimeout("duration", 0x80, -1, 50);
+    futexTimeout("monotonic time", 0x89, 1, 50);
+    futexTimeout("real time", 0x189, 0, 50);
+    futexTimeout("time already past", 0x89, 1, -50);
     return results;
 }

@@ -26,12 +26,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 
 #include "jit.h"
 
 int jitEnabled = 1;
 static int sseSupported;             // SSE 4.2 (any PC since 2009): floating point and SIMD as translated code
 uint64_t jitInstructions, jitFlushes, jitBlocksTranslated;
+uint64_t jitTranslateNs;              // time spent translating (only counted while profiling)
 
 // ------------------------------------------------------------ the interpreter's groups
 //
@@ -1574,9 +1576,14 @@ int jitTranslatable(uint32_t insn, uint64_t pc) { return translate(NULL, pc, ins
 
 // ------------------------------------------------------------ blocks
 
-#define CODE_SIZE (16u << 20)        // room for translated code; when full, start over
+// Room for translated code; when full, start over. Big programs need a lot: with
+// 16 MB, Roblox filled it 10 to 18 times in 30 seconds while starting, and
+// translated the same code again each time. The memory is only used as far as
+// it is filled. ARM64EMU_JIT_CACHE=<megabytes, 1 to 1024> overrides it.
+#define DEFAULT_CODE_MB 128
+static size_t codeSize = (size_t)DEFAULT_CODE_MB << 20;
 #define BLOCK_MAX 128                // instructions per block at most
-#define TABLE_BITS 18
+#define TABLE_BITS 20
 #define TABLE_SIZE (1u << TABLE_BITS)
 #define NOT_TRANSLATED ((JitFn)(uintptr_t)1)   // a table entry: the instruction there is the interpreter's
 
@@ -1662,7 +1669,7 @@ void jitMemoryChanged(uint64_t addr, uint64_t len)
 
 static JitFn translateBlock(uint64_t pc)
 {
-    Asm a = {.p = code + codeUsed, .end = code + CODE_SIZE};
+    Asm a = {.p = code + codeUsed, .end = code + codeSize};
     uint8_t* start = a.p;
     prologue(&a);
     // the body (other blocks jump here): count the instructions first, a
@@ -1710,10 +1717,12 @@ JitFn jitBlock(uint64_t pc)
             checked = 1;
             const char* e = getenv("ARM64EMU_JIT");
             if (e && strcmp(e, "0") == 0) jitEnabled = 0;
-            else { checkGroups(); sseSupported = __builtin_cpu_supports("sse4.2"); }
+            const char* mb = getenv("ARM64EMU_JIT_CACHE");
+            if (mb && atoi(mb) >= 1 && atoi(mb) <= 1024) codeSize = (size_t)atoi(mb) << 20;
+            if (jitEnabled) { checkGroups(); sseSupported = __builtin_cpu_supports("sse4.2"); }
         }
         if (!jitEnabled) return NULL;
-        code = mmap(NULL, CODE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        code = mmap(NULL, codeSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (code == MAP_FAILED) {
             code = NULL;
             jitEnabled = 0;
@@ -1721,16 +1730,23 @@ JitFn jitBlock(uint64_t pc)
             return NULL;
         }
     }
-    if (usedCount >= TABLE_SIZE / 2 || codeUsed > CODE_SIZE - (64u << 10)) {
+    if (usedCount >= TABLE_SIZE / 2 || codeUsed > codeSize - (64u << 10)) {
         jitFlush();
         i = slotFor(pc);
     }
+    struct timespec t0, t1;
+    int timed = profileEnabled();
+    if (timed) clock_gettime(CLOCK_MONOTONIC, &t0);
     JitFn fn = translateBlock(pc);
     if (!fn) {                                                // out of room in the middle: start over
         jitFlush();
         i = slotFor(pc);
         fn = translateBlock(pc);
         if (!fn) fn = NOT_TRANSLATED;
+    }
+    if (timed) {
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        jitTranslateNs += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000l + (t1.tv_nsec - t0.tv_nsec));
     }
     table[i].pc = pc;
     table[i].fn = fn;

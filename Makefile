@@ -87,7 +87,7 @@ test: all tests/native/jittest
 	./arm64emu --lib tests/arm64/libdemo.so --call demo_main 7 > tests/lib-out.txt
 	diff tests/lib-expected.txt tests/lib-out.txt && echo "shared library test: same as the PC"
 	./tests/native/rundemo ./tests/native/libthreadtest.so thread_main > tests/thread-expected.txt
-	./arm64emu --lib tests/arm64/libthreadtest.so --call thread_main > tests/thread-out.txt
+	timeout 60 ./arm64emu --lib tests/arm64/libthreadtest.so --call thread_main > tests/thread-out.txt
 	diff tests/thread-expected.txt tests/thread-out.txt && echo "thread test: same as the PC"
 	./tests/native/apitest tests/arm64/libapitest.so > tests/api-out.txt
 	diff tests/api-expected.txt tests/api-out.txt && echo "library interface test: as expected"

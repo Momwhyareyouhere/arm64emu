@@ -77,12 +77,12 @@ static void report(double now)
             (double)(hostCallsTotal - lastHostCalls) / wall,
             100.0 * (cpu - lastCpu) / wall);
     {
-        static uint64_t lastJit, lastTotal, lastFlushes, lastBlocks;
+        static uint64_t lastJit, lastTotal, lastFlushes, lastBlocks, lastNs;
         uint64_t total = totalInstructions;
-        fprintf(stderr, "  JIT: %.0f%% of the instructions, %lu blocks translated, %lu flushes\n",
+        fprintf(stderr, "  JIT: %.0f%% of the instructions, %lu blocks translated in %.1f s, %lu flushes\n",
                 total > lastTotal ? 100.0 * (double)(jitInstructions - lastJit) / (double)(total - lastTotal) : 0.0,
-                (unsigned long)(jitBlocksTranslated - lastBlocks), (unsigned long)(jitFlushes - lastFlushes));
-        lastJit = jitInstructions; lastTotal = total; lastFlushes = jitFlushes; lastBlocks = jitBlocksTranslated;
+                (unsigned long)(jitBlocksTranslated - lastBlocks), (double)(jitTranslateNs - lastNs) / 1e9, (unsigned long)(jitFlushes - lastFlushes));
+        lastJit = jitInstructions; lastTotal = total; lastFlushes = jitFlushes; lastBlocks = jitBlocksTranslated; lastNs = jitTranslateNs;
     }
 
     // Top PCs (all time). Selection by repeated scans: fine for a report.

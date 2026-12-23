@@ -449,11 +449,22 @@ long threadsFutex(uint64_t addr, int op, uint32_t value, const struct timespec* 
     if (cmd == 0 || cmd == 9) {           // FUTEX_WAIT, FUTEX_WAIT_BITSET
         if (*(volatile uint32_t*)(uintptr_t)addr != value) return -EAGAIN;
         struct timespec deadline, *dl = NULL;
-        if (timeout) {                    // FUTEX_WAIT gives a relative time
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += timeout->tv_sec;
-            deadline.tv_nsec += timeout->tv_nsec;
-            if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
+        if (timeout) {
+            // FUTEX_WAIT gives a duration, FUTEX_WAIT_BITSET a point in time (on the
+            // monotonic clock, unless FUTEX_CLOCK_REALTIME is set). Taking the second
+            // for a duration sleeps for as long as the PC has been running: Roblox's
+            // picture stopped as soon as no other event happened to wake its threads.
+            int64_t ns = timeout->tv_sec * 1000000000ll + timeout->tv_nsec;
+            struct timespec now;
+            if (cmd == 9) {
+                clock_gettime(op & 0x100 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
+                ns -= now.tv_sec * 1000000000ll + now.tv_nsec;
+                if (ns < 0) ns = 0;
+            }
+            clock_gettime(CLOCK_REALTIME, &now);      // the clock waitForEvent uses
+            ns += now.tv_sec * 1000000000ll + now.tv_nsec;
+            deadline.tv_sec = ns / 1000000000ll;
+            deadline.tv_nsec = ns % 1000000000ll;
             dl = &deadline;
         }
         return waitForEvent(dl) == ETIMEDOUT ? -ETIMEDOUT : 0;

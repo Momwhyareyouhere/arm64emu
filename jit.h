@@ -17,7 +17,7 @@ JitFn jitBlock(uint64_t pc);          // the block that starts at pc (translated
 void jitLink(Cpu* cpu);               // after a block: lets the jump it left by go straight to the next block
 void jitFlush(void);                  // forget all translations
 void jitMemoryChanged(uint64_t addr, uint64_t len);   // unmapped or made executable: flushes if code from there was translated
-extern uint64_t jitFlushes, jitBlocksTranslated;      // (for the profiler)
+extern uint64_t jitFlushes, jitBlocksTranslated, jitTranslateNs;      // (for the profiler)
 int jitTranslatable(uint32_t insn, uint64_t pc);   // whether the JIT knows this instruction (tests)
 
 // From emu.c: the interpreter's decoding, shared with the JIT
