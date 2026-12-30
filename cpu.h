@@ -29,7 +29,9 @@ typedef struct {
     uint64_t executed;    // how many instructions ran (for the statistics)
     int returned;         // set when a function started by callGuest() has returned
     int errnoValue;       // the thread's errno, for __errno()
-    uint64_t exclusiveStamp;  // for ldxr/stxr: the lock handover count at the exclusive load (+1, 0 = none)
+    uint64_t exclusiveAddr;   // for ldxr/stxr: where the last exclusive load was (0 = none) ...
+    uint64_t exclusiveValue[2];   // ... and what it read there
+    int inCode;           // this thread is in translated code (threads.c: enterCode)
     int hostStub;         // the host function this thread is in right now, +1 (0 = running ARM64 code)
     int64_t jitBudget;    // the JIT: instructions translated code may still run before it returns to the main loop
     uint64_t jitLinkSite; // the JIT: the jump a block left by, to be pointed at the next block (0 = none)
@@ -69,16 +71,30 @@ static inline void setReg(Cpu* cpu, int r, uint64_t value, int isSp, int sf)
 
 // The program's memory sits at the same addresses inside the emulator's own
 // process, so an ARM64 address is a valid pointer here.
+// (Each access is one PC access: another thread never sees half of it.)
+typedef uint16_t __attribute__((may_alias, aligned(1))) Mem16;
+typedef uint32_t __attribute__((may_alias, aligned(1))) Mem32;
+typedef uint64_t __attribute__((may_alias, aligned(1))) Mem64;
 static inline uint64_t load(uint64_t addr, int bytes)
 {
-    uint64_t v = 0;
-    memcpy(&v, (void*)(uintptr_t)addr, (size_t)bytes);
-    return v;
+    void* p = (void*)(uintptr_t)addr;
+    switch (bytes) {
+    case 1: return *(volatile uint8_t*)p;
+    case 2: return *(volatile Mem16*)p;
+    case 4: return *(volatile Mem32*)p;
+    default: return *(volatile Mem64*)p;
+    }
 }
 
 static inline void store(uint64_t addr, uint64_t value, int bytes)
 {
-    memcpy((void*)(uintptr_t)addr, &value, (size_t)bytes);
+    void* p = (void*)(uintptr_t)addr;
+    switch (bytes) {
+    case 1: *(volatile uint8_t*)p = (uint8_t)value; break;
+    case 2: *(volatile Mem16*)p = (uint16_t)value; break;
+    case 4: *(volatile Mem32*)p = (uint32_t)value; break;
+    default: *(volatile Mem64*)p = value; break;
+    }
 }
 
 int conditionHolds(Cpu* cpu, int cond);

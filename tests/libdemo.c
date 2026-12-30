@@ -1,6 +1,7 @@
 // Test library for the ARM64 loader. Built for ARM64 (run in arm64emu) and
 // for the PC (run with the real dynamic loader); both must print the same.
 // No headers: the C library functions are declared here by hand.
+typedef __WCHAR_TYPE__ wchar_t;
 int printf(const char* fmt, ...);
 int snprintf(char* buf, unsigned long size, const char* fmt, ...);
 int puts(const char* s);
@@ -93,6 +94,8 @@ static void dlTests(void)
 typedef long JmpBuf[32];
 int setjmp(JmpBuf b);
 void longjmp(JmpBuf b, int v) __attribute__((noreturn));
+long double strtold(const char* s, char** end);
+int swprintf(wchar_t* out, unsigned long size, const wchar_t* fmt, ...);
 unsigned long strlcpy(char* dst, const char* src, unsigned long size);
 static JmpBuf jumpBack;
 static __attribute__((noinline)) void jumpFrom(int depth, int v)
@@ -114,6 +117,15 @@ static __attribute__((noinline)) void jumpTests(long n)
     char small[6];
     unsigned long need = strlcpy(small, "truncated text", sizeof small);
     printf("strlcpy: \"%s\" needs %lu\n", small, need);
+    char* rest;
+    // 128 bits on ARM64, 80 on the PC: the sign and exponent are the top 16 of both
+    union { long double value; unsigned short part[8]; } half = {strtold("-0.5 more", &rest)};
+    printf("strtold: %x, then \"%s\"\n", half.part[sizeof(void*) == 8 && __LDBL_MANT_DIG__ == 113 ? 7 : 4], rest);
+    wchar_t wide[24];
+    int written = swprintf(wide, 24, L"%d \u00e4\u20ac %s %.2f", -7, "text", 2.5);
+    printf("swprintf: %d:", written);
+    for (int i = 0; i < written; i++) printf(" %x", (unsigned)wide[i]);
+    printf(", too long: %d\n", swprintf(wide, 4, L"%d", 123456));
 }
 
 long demo_main(long n)

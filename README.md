@@ -18,9 +18,9 @@ ARM64 address is a real address), so loads and stores are plain memory accesses.
   across-lane reductions
 - **Atomics**: load-exclusive/store-exclusive and the ARMv8.1 LSE instructions
   (`cas`, `casp`, `ldadd`, `swp`, ...)
-- **Threads**: every ARM64 thread is a real PC thread. One global lock lets only
-  one of them run ARM64 code at a time; a thread gives it up when it blocks
-  (mutexes, condition variables, `sleep`, host calls)
+- **Threads**: every ARM64 thread is a real PC thread. They run in
+  parallel on all cores; ARM's atomics and barriers become the PC's, and
+  mutexes, condition variables and semaphores wait with futexes
 - **A loader for Android libraries**: ELF `ET_DYN`, Android's packed `APS2` and
   `RELR` relocations, constructors, `dlopen`/`dlsym`/`dl_iterate_phdr`
 - **A small Android C library**: the libc, math and pthread functions such
@@ -81,7 +81,7 @@ and [dexvm](https://github.com/Momwhyareyouhere/dexvm) for JNI.
 
 | Setting | What it does |
 | --- | --- |
-| `ARM64EMU_PROFILE=1` | every 30 s: instructions/s, lock handovers/s, CPU use, the hottest guest code (library + offset) and the most called imports |
+| `ARM64EMU_PROFILE=1` | every 30 s: instructions/s, CPU use, the hottest guest code (library + offset) and the most called imports |
 | `ARM64EMU_STATS=1` | the number of instructions at the end, and how many ran as JIT code |
 | `ARM64EMU_JIT=0` | no JIT: the interpreter runs everything (to tell whether a problem is the JIT's) |
 | `ARM64EMU_TRACE=1` | every instruction (very slow, very long; turns the JIT off) |
@@ -102,7 +102,7 @@ An unknown instruction stops the emulator with its encoding and address.
 | `fpsimd.c` | floating point and SIMD |
 | `loader.c` | loading, relocating and linking libraries |
 | `hostlib.c` | the C library functions, run natively |
-| `threads.c` | threads, the global lock, mutexes, condition variables |
+| `threads.c` | threads, mutexes, semaphores, condition variables |
 | `jit.c`, `jit.h` | the JIT: ARM64 blocks translated into x86-64 code |
 | `profile.c` | the profiler (`ARM64EMU_PROFILE`) |
 | `api.c`, `arm64emu.h`, `nativecall.S` | the library interface |
@@ -150,8 +150,7 @@ the landing page after 18 s and about 33-38 frames a second there (before JIT st
 
 Next for the JIT: `fmadd`/`fmla` with the PC's FMA instructions where it has
 them, the SIMD instructions that still call the interpreter (max/min, narrowing,
-`ld1`/`st1`, `tbl`), and keeping registers across blocks. Beyond the JIT: the
-global lock, which lets only one thread run ARM64 code at a time.
+`ld1`/`st1`, `tbl`), and keeping registers across blocks.
 
 ## License
 

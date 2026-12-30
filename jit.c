@@ -21,6 +21,7 @@
 // The translations are forgotten (jitFlush) when the program unmaps memory or
 // makes it executable: code there may be new.
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@
 #include <time.h>
 
 #include "jit.h"
+#include "threads.h"
 
 int jitEnabled = 1;
 static int sseSupported;             // SSE 4.2 (any PC since 2009): floating point and SIMD as translated code
@@ -420,6 +422,14 @@ static uint8_t* budgetGone(Asm* a)
 static void exitTo(Asm* a, uint64_t target)
 {
     uint8_t* tired = budgetGone(a);
+    // jitLink changes the jump while other threads may be running it: its
+    // distance (4 bytes) must lie within 8 aligned bytes to change in one piece
+    switch (((uintptr_t)a->p + 1) & 7) {
+    case 5: byte(a, 0x0f); byte(a, 0x1f); byte(a, 0x00); break;   // nop, 3 bytes
+    case 6: byte(a, 0x66); byte(a, 0x90); break;                  // nop, 2 bytes
+    case 7: byte(a, 0x90); break;                                 // nop
+    default: break;
+    }
     uint8_t* link = jumpForward(a, -1);      // jmp: to the code below until linked
     landHere(a, tired);
     landHere(a, link);
@@ -1170,7 +1180,16 @@ static int translate(Asm* a, uint64_t pc, uint32_t insn, int emit)
         memset(a->xUsed, 0, sizeof a->xUsed);
         return OK;
     }
-    case G_HINT: case G_BARRIER:                              // nothing to do (as in the interpreter)
+    case G_BARRIER:
+        // A PC only lets a store be overtaken by a later load, which the full
+        // barriers forbid (dmb/dsb with "ish", "sy" ...: the low two bits of
+        // the option set); the others (ishld, ishst, isb) need nothing
+        if (emit && (insn & 0xff) != 0xdf && (insn & 0x300) == 0x300) {
+            static const uint8_t lockAdd[] = {0xf0, 0x83, 0x04, 0x24, 0x00};   // lock add dword [rsp], 0
+            for (size_t i = 0; i < sizeof lockAdd; i++) byte(a, lockAdd[i]);
+        }
+        return OK;
+    case G_HINT:                                              // nothing to do (as in the interpreter)
         return OK;
 
     // ---- arithmetic
@@ -1634,14 +1653,27 @@ static uint64_t regionList[REGION_SLOTS / 2];
 static uint32_t regionSlot[REGION_SLOTS / 2];  // where each is in regionSet (to clear it quickly)
 static uint32_t regionCount;
 
-void jitFlush(void)
+// All changes to the translations happen under this lock. Finding a block and
+// running it need no lock.
+static pthread_mutex_t jitLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void jitFlush(void)      // with jitLock held, and outside translated code
 {
+    closeCode();
     for (uint32_t i = 0; i < usedCount; i++) table[used[i]].pc = 0;
     usedCount = 0;
     codeUsed = 0;
     for (uint32_t i = 0; i < regionCount; i++) regionSet[regionSlot[i]] = 0;
     regionCount = 0;
     jitFlushes++;
+    openCode();
+}
+
+void jitForget(void)
+{
+    pthread_mutex_lock(&jitLock);
+    jitFlush();
+    pthread_mutex_unlock(&jitLock);
 }
 
 // Remembers that code from pc .. end-1 was translated; 0 if the set is full
@@ -1663,8 +1695,10 @@ void jitMemoryChanged(uint64_t addr, uint64_t len)
 {
     if (!len) return;
     uint64_t first = addr >> REGION_SHIFT, last = (addr + len - 1) >> REGION_SHIFT;
+    pthread_mutex_lock(&jitLock);
     for (uint32_t i = 0; i < regionCount; i++)
-        if (regionList[i] >= first && regionList[i] <= last) { jitFlush(); return; }
+        if (regionList[i] >= first && regionList[i] <= last) { jitFlush(); break; }
+    pthread_mutex_unlock(&jitLock);
 }
 
 static JitFn translateBlock(uint64_t pc)
@@ -1703,14 +1737,41 @@ static JitFn translateBlock(uint64_t pc)
     return (JitFn)(void*)start;
 }
 
-JitFn jitBlock(uint64_t pc)
+// The table entry for pc, or the empty one where it belongs
+static uint32_t findSlot(uint64_t pc)
 {
     uint32_t i = slotFor(pc);
-    while (table[i].pc) {
-        if (table[i].pc == pc) return table[i].fn == NOT_TRANSLATED ? NULL : table[i].fn;
-        i = (i + 1) & (TABLE_SIZE - 1);
+    uint64_t there;
+    while ((there = __atomic_load_n(&table[i].pc, __ATOMIC_ACQUIRE)) != 0 && there != pc) i = (i + 1) & (TABLE_SIZE - 1);
+    return i;
+}
+
+static JitFn addBlock(uint64_t pc);
+
+JitFn jitBlock(Cpu* cpu, uint64_t pc)
+{
+    uint32_t i = findSlot(pc);
+    if (__atomic_load_n(&table[i].pc, __ATOMIC_ACQUIRE) != pc) {     // not seen yet: translate it
+        // (outside, so that a flush never waits for a thread that waits for jitLock)
+        do {
+            leaveCode(cpu);
+            pthread_mutex_lock(&jitLock);
+            JitFn fn = addBlock(pc);
+            pthread_mutex_unlock(&jitLock);
+            enterCode(cpu);
+            if (!fn) return NULL;
+            i = findSlot(pc);                                 // (again: it may have been flushed meanwhile)
+        } while (__atomic_load_n(&table[i].pc, __ATOMIC_ACQUIRE) != pc);
     }
-    // not seen yet: translate it
+    JitFn fn = table[i].fn;
+    return fn == NOT_TRANSLATED ? NULL : fn;
+}
+
+// Translates the block at pc (with jitLock held). NULL: the JIT does not work.
+static JitFn addBlock(uint64_t pc)
+{
+    uint32_t i = findSlot(pc);
+    if (table[i].pc == pc) return table[i].fn;                // another thread was quicker
     if (!code) {
         static int checked;
         if (!checked) {
@@ -1748,10 +1809,10 @@ JitFn jitBlock(uint64_t pc)
         clock_gettime(CLOCK_MONOTONIC, &t1);
         jitTranslateNs += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000l + (t1.tv_nsec - t0.tv_nsec));
     }
-    table[i].pc = pc;
     table[i].fn = fn;
+    __atomic_store_n(&table[i].pc, pc, __ATOMIC_RELEASE);     // last: other threads look without a lock
     used[usedCount++] = i;
-    return fn == NOT_TRANSLATED ? NULL : fn;
+    return fn;
 }
 
 void jitLink(Cpu* cpu)
@@ -1760,8 +1821,8 @@ void jitLink(Cpu* cpu)
     if (!site) return;
     cpu->jitLinkSite = 0;
     uint64_t flushes = jitFlushes;
-    JitFn fn = jitBlock(cpu->pc);
+    JitFn fn = jitBlock(cpu, cpu->pc);
     if (!fn || flushes != jitFlushes) return;                 // nothing to go to, or the jump is gone
     int32_t d = (int32_t)((uint8_t*)(void*)fn + PROLOGUE_SIZE - (site + 4));
-    memcpy(site, &d, 4);
+    __atomic_store_n((Mem32*)site, (uint32_t)d, __ATOMIC_RELEASE);   // in one piece: see exitTo
 }

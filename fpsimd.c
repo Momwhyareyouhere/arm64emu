@@ -730,6 +730,16 @@ static int simdThreeSame(Cpu* cpu, uint32_t insn, int scalar)
                 if ((isinf(x) && y == 0) || (x == 0 && isinf(y))) z = (signbit(x) != signbit(y)) ? -2.0 : 2.0;
                 else z = dbl ? x * y : (double)((float)x * (float)y);
                 break;
+            case (1 << 6) | (0 << 5) | 0x1e: case (1 << 6) | (1 << 5) | 0x1e:                          // fmaxp, fminp
+            case (1 << 6) | (0 << 5) | 0x18: case (1 << 6) | (1 << 5) | 0x18: {                        // fmaxnmp, fminnmp
+                if (scalar) return 0;
+                const Vreg* from = i < lanes / 2 ? n : m;
+                int k = (i % (lanes / 2)) * 2;
+                double p = laneFloat(from, k, dbl), next = laneFloat(from, k + 1, dbl);
+                if (opcode == 0x1e) z = a ? armMin(p, next) : armMax(p, next);
+                else z = a ? armMinNum(p, next) : armMaxNum(p, next);
+                break;
+            }
             case (1 << 6) | (0 << 5) | 0x1a: {                                                         // faddp
                 if (scalar) return 0;
                 int half = lanes / 2;

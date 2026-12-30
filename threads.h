@@ -9,18 +9,13 @@
 typedef struct { const char* name; void (*fn)(Cpu* cpu); } ThreadFn;
 extern const ThreadFn threadFunctions[];   // pthread_* and friends, ends with {NULL, NULL}
 
-// The global lock: only the thread holding it runs ARM64 code
-void globalLock(void);
-void globalUnlock(void);
-void globalYield(void);
-extern volatile int threadsWaiting;
-extern uint64_t lockHandovers;
+// Around running translated code; closeCode waits until every thread is outside
+void enterCode(Cpu* cpu);
+void leaveCode(Cpu* cpu);
+void closeCode(void);
+void openCode(void);
 
-// For host functions that may block for a while
-void blockingBegin(void);
-void blockingEnd(void);
-
-long threadsFutex(uint64_t addr, int op, uint32_t value, const struct timespec* timeout);
+long threadsFutex(uint64_t addr, uint64_t op, uint64_t value, uint64_t timeout, uint64_t addr2, uint64_t value3);
 
 // emu.c: crash messages for the ARM64 code running on this PC thread
 void catchCrashesHere(Cpu* cpu);

@@ -18,6 +18,7 @@
 // so to the ARM64 code they look like any other function.
 
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -60,6 +61,9 @@ typedef struct Library {
 } Library;
 
 static Library* libraries;          // everything loaded so far, in load order
+// One thread at a time loads libraries or makes stubs (recursive: a library's
+// constructors may load others)
+static pthread_mutex_t loaderLock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static int verbose;
 
 // ------------------------------------------------------------- host stubs
@@ -355,7 +359,7 @@ static void runInitializers(Cpu* cpu, Library* lib)
         if (fns[i] && fns[i] != ~0ull) callGuest(cpu, fns[i], NULL, 0);
 }
 
-Library* loadLibrary(Cpu* cpu, const char* path)
+static Library* loadLibraryLocked(Cpu* cpu, const char* path)
 {
     const char* slash = strrchr(path, '/');
     const char* base = slash ? slash + 1 : path;
@@ -470,6 +474,13 @@ Library* loadLibrary(Cpu* cpu, const char* path)
     runInitializers(cpu, lib);
     return lib;
 }
+Library* loadLibrary(Cpu* cpu, const char* path)
+{
+    pthread_mutex_lock(&loaderLock);
+    Library* lib = loadLibraryLocked(cpu, path);
+    pthread_mutex_unlock(&loaderLock);
+    return lib;
+}
 
 // ------------------------------------------------- the dynamic linker (libdl)
 //
@@ -507,7 +518,7 @@ static int isAndroidLibrary(const char* name)
            strcmp(base, "libmediandk.so") == 0;
 }
 
-void dlOpen(Cpu* cpu)                     // void* dlopen(const char* name, int flags)
+static void dlOpenLocked(Cpu* cpu)                     // void* dlopen(const char* name, int flags)
 {
     const char* name = (const char*)(uintptr_t)cpu->x[0];
     if (!name) { cpu->x[0] = (uint64_t)(uintptr_t)&systemLibrary; return; }   // the program itself
@@ -534,7 +545,7 @@ void dlOpen(Cpu* cpu)                     // void* dlopen(const char* name, int 
     cpu->x[0] = (uint64_t)(uintptr_t)l;
 }
 
-void dlSym(Cpu* cpu)                      // void* dlsym(void* handle, const char* name)
+static void dlSymLocked(Cpu* cpu)                      // void* dlsym(void* handle, const char* name)
 {
     uint64_t handle = cpu->x[0];
     const char* name = (const char*)(uintptr_t)cpu->x[1];
@@ -547,6 +558,18 @@ void dlSym(Cpu* cpu)                      // void* dlsym(void* handle, const cha
     cpu->x[0] = a;
 }
 
+void dlOpen(Cpu* cpu)
+{
+    pthread_mutex_lock(&loaderLock);
+    dlOpenLocked(cpu);
+    pthread_mutex_unlock(&loaderLock);
+}
+void dlSym(Cpu* cpu)
+{
+    pthread_mutex_lock(&loaderLock);
+    dlSymLocked(cpu);
+    pthread_mutex_unlock(&loaderLock);
+}
 void dlClose(Cpu* cpu) { cpu->x[0] = 0; }   // libraries stay loaded
 void dlError(Cpu* cpu)
 {

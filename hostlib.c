@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
 #include <unistd.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -380,22 +381,16 @@ static void h_toupper(Cpu* cpu) { RET(toupper((int)X(0))); }
 static void h_tolower(Cpu* cpu) { RET(tolower((int)X(0))); }
 
 // qsort calls an ARM64 comparison function: the emulator runs it for each pair
-static Cpu* sortCpu;
-static uint64_t sortCompare;
-static int compareThunk(const void* a, const void* b)
+typedef struct { Cpu* cpu; uint64_t compare; } Sort;
+static int compareThunk(const void* a, const void* b, void* sort)
 {
     uint64_t args[2] = {(uint64_t)(uintptr_t)a, (uint64_t)(uintptr_t)b};
-    return (int)callGuest(sortCpu, sortCompare, args, 2);
+    return (int)callGuest(((Sort*)sort)->cpu, ((Sort*)sort)->compare, args, 2);
 }
 static void h_qsort(Cpu* cpu)
 {
-    Cpu* oldCpu = sortCpu;
-    uint64_t oldCompare = sortCompare;
-    sortCpu = cpu;
-    sortCompare = X(3);
-    qsort(PTR(0), X(1), X(2), compareThunk);
-    sortCpu = oldCpu;
-    sortCompare = oldCompare;
+    Sort sort = {cpu, X(3)};
+    qsort_r(PTR(0), X(1), X(2), compareThunk, &sort);
 }
 
 // ---------------------------------------------------------------- the rest
@@ -820,6 +815,69 @@ static void h_longjmp(Cpu* cpu)
 
 // strlcpy, strlcat (BSD, bionic): copy what fits, always end with a 0, give
 // the length the whole result would have
+// long double: 128 bits on ARM64 (IEEE quad), returned in v0
+static void retQuad(Cpu* cpu, __float128 v) { memcpy(&cpu->vr[0], &v, 16); }
+static void h_strtold(Cpu* cpu) { retQuad(cpu, (__float128)strtof128(STR(0), PTR(1))); }
+static void h_wcstold(Cpu* cpu) { retQuad(cpu, (__float128)wcstof128(PTR(0), PTR(1))); }
+
+// swprintf(wchar_t* out, size_t size, const wchar_t* fmt, ...): printf's, through UTF-8
+static char* wideToUtf8(const uint32_t* w)
+{
+    size_t n = 0;
+    while (w[n]) n++;
+    char* out = malloc(4 * n + 1);
+    char* o = out;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t c = w[i];
+        if (c < 0x80) *o++ = (char)c;
+        else {
+            int more = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+            static const uint8_t lead[4] = {0, 0xc0, 0xe0, 0xf0};
+            *o++ = (char)(lead[more] | (c >> (6 * more)));
+            while (more--) *o++ = (char)(0x80 | ((c >> (6 * more)) & 0x3f));
+        }
+    }
+    *o = 0;
+    return out;
+}
+static void h_swprintf(Cpu* cpu)
+{
+    uint32_t* out = PTR(0);
+    uint64_t size = X(1), n = 0;
+    char* fmt = wideToUtf8(PTR(2));
+    Args a = {.cpu = cpu, .nextX = 3, .nextV = 0, .stack = cpu->sp};
+    char* text = format(fmt, &a);
+    free(fmt);
+    const uint8_t* t = (const uint8_t*)text;
+    int fits = size > 0;
+    while (*t && fits) {
+        int more = *t < 0x80 ? 0 : *t < 0xe0 ? 1 : *t < 0xf0 ? 2 : 3;
+        uint32_t c = more ? *t & (0x3f >> more) : *t;
+        t++;
+        for (; more && (*t & 0xc0) == 0x80; more--) c = c << 6 | (*t++ & 0x3f);
+        if (n + 1 >= size) fits = 0;
+        else out[n++] = c;
+    }
+    if (size) out[n] = 0;
+    free(text);
+    RET(fits ? n : (uint64_t)-1);
+}
+
+// The character table some code reads directly: (_ctype_ + 1)[c], bionic's bits
+static uint8_t ctypeTable[257];
+static uint64_t ctypeVar = (uint64_t)(uintptr_t)ctypeTable;
+__attribute__((constructor)) static void fillCtype(void)
+{
+    for (int c = 0; c < 128; c++) {
+        int b = isupper(c) ? 1 : islower(c) ? 2 : isdigit(c) ? 4 : ispunct(c) ? 0x10 : 0;
+        if (isspace(c)) b |= 8;
+        if (iscntrl(c)) b |= 0x20;
+        if (isxdigit(c) && !isdigit(c)) b |= 0x40;
+        if (c == ' ') b |= 0x80;
+        ctypeTable[c + 1] = (uint8_t)b;
+    }
+}
+
 static void h_strlcpy(Cpu* cpu)
 {
     char* d = PTR(0);
@@ -860,6 +918,9 @@ static const struct { const char* name; HostFn fn; } table[] = {
     {"setjmp", h_setjmp}, {"_setjmp", h_setjmp}, {"sigsetjmp", h_setjmp},
     {"longjmp", h_longjmp}, {"_longjmp", h_longjmp}, {"siglongjmp", h_longjmp},
     {"strlcpy", h_strlcpy}, {"strlcat", h_strlcat},
+    {"strtold", h_strtold}, {"strtold_l", h_strtold}, {"wcstold", h_wcstold}, {"swprintf", h_swprintf},
+    {"isdigit_l", h_isdigit}, {"islower_l", h_islower}, {"isupper_l", h_isupper}, {"isxdigit_l", h_isxdigit},
+    {"toupper_l", h_toupper}, {"tolower_l", h_tolower}, {"__strncat_chk", h_strncat},
     {"memcpy", h_memcpy}, {"memmove", h_memmove}, {"memset", h_memset}, {"memcmp", h_memcmp}, {"memchr", h_memchr},
     {"__memcpy_chk", h_memcpy}, {"__memset_chk", h_memset}, {"__memmove_chk", h_memmove},
     {"__strlen_chk", h_strlen},
@@ -956,7 +1017,7 @@ static const struct { const char* name; void* address; } dataTable[] = {
     {"environ", &environVar}, {"optarg", &optargVar}, {"optind", &optindVar}, {"tzname", tznameVar},
     {"daylight", &daylightVar}, {"timezone", &timezoneVar}, {"in6addr_any", in6addrAny},
     {"in6addr_loopback", in6addrLoopback},
-    {"__stack_chk_guard", &stackGuard}, {"__sF", fakeFiles},
+    {"__stack_chk_guard", &stackGuard}, {"__sF", fakeFiles}, {"_ctype_", &ctypeVar},
     {"stdin", &fakeStdin}, {"stdout", &fakeStdout}, {"stderr", &fakeStderr},
 };
 #define DATA_SIZE ((int)(sizeof dataTable / sizeof dataTable[0]))
@@ -984,17 +1045,15 @@ uint64_t hostDataAddress(const char* name)
 // and processor-feature answers only fit ARM64 in the emulator's version.
 static const char* keptNames[] = {
     "printf", "fprintf", "vfprintf", "snprintf", "sprintf", "vsnprintf", "__vsnprintf_chk", "vasprintf",
-    "__android_log_print", "__android_log_vprint", "syscall", "puts", "putchar", "fputs", "fputc", "fwrite", "__fwrite_chk",
+    "strtold", "strtold_l", "wcstold", "swprintf", "__android_log_print", "__android_log_vprint", "syscall", "puts", "putchar", "fputs", "fputc", "fwrite", "__fwrite_chk",
     "fflush", "setvbuf", "stdin", "stdout", "stderr", "__sF", "qsort", "bsearch", "getauxval",
     "dl_iterate_phdr", "dladdr", "dlopen", "dlsym", "dlerror", "dlclose", "__errno", "__errno_location",
     "setjmp", "_setjmp", "sigsetjmp", "longjmp", "_longjmp", "siglongjmp", NULL,
 };
 // Pure functions: they only touch their arguments (or read the clock) and never wait, so the
 // emulator's version (the PC's optimized C library) gives the same answer
-// much faster. The embedding program's version is a callback, and every
-// callback hands the global lock to the other threads and queues for it
-// again: for a 20-nanosecond strlen that cost a whole round of thread
-// switches (the engine makes ~100,000 such calls a second).
+// much faster than a callback into the embedding program (the engine makes
+// ~100,000 such calls a second).
 static const char* pureNames[] = {
     "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp", "strchr", "strrchr",
     "strstr", "strcpy", "strncpy", "strcat", "strncat", "strdup", "memchr", "memrchr", "memcmp",
@@ -1038,9 +1097,7 @@ static void nativeCall(Cpu* cpu, uint64_t fn)
                         dladdr((void*)(uintptr_t)fn, &where) && where.dli_sname ? where.dli_sname : "?");
             }
         }
-    blockingBegin();                                            // native code may wait (swapping frames ...)
     a64_native_call(cpu->x, stackArgs, 10, vecs, fn, out);
-    blockingEnd();
     cpu->x[0] = out[0];
     cpu->x[1] = out[1];
     memset(&cpu->vr[0], 0, 32);
@@ -1050,9 +1107,7 @@ static void nativeCall(Cpu* cpu, uint64_t fn)
 
 static void callbackCall(Cpu* cpu, uint64_t id)
 {
-    blockingBegin();          // the embedding program's code may wait: let other ARM64 threads run
     a64GoCall(cpu, (int64_t)id);
-    blockingEnd();
 }
 
 // With an embedding program: hand the current call (same registers) to its

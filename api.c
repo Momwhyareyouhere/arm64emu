@@ -21,9 +21,7 @@ Cpu* a64_new_thread(size_t stackSize) { return threadsNewCpu(stackSize); }
 
 int a64_load(Cpu* cpu, const char* path)
 {
-    globalLock();            // constructors run ARM64 code
     struct Library* lib = loadLibrary(cpu, path);
-    globalUnlock();
     return lib ? 0 : -1;
 }
 
@@ -41,15 +39,12 @@ void a64_exports(void (*visit)(const char* name, uint64_t address, void* ctx), v
 
 uint64_t a64_call(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
 {
-    globalLock();
     uint64_t r = callGuest(cpu, fn, args, nargs);
-    globalUnlock();
     return r;
 }
 
 uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* a, uint64_t* fpResult)
 {
-    globalLock();
     for (int i = 0; i < a->nv && i < 8; i++) {
         memset(&cpu->vr[i], 0, sizeof cpu->vr[i]);
         cpu->vr[i].d[0] = a->v[i];
@@ -63,7 +58,6 @@ uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* a, uint64_t* fpResu
     uint64_t r = callGuest(cpu, fn, a->x, a->nx);
     if (fpResult) *fpResult = cpu->vr[0].d[0];
     cpu->sp = savedSp;
-    globalUnlock();
     return r;
 }
 
@@ -71,9 +65,7 @@ uint64_t librarySymbol(struct Library* lib, const char* name);
 
 A64Library* a64_open(Cpu* cpu, const char* path)
 {
-    globalLock();            // constructors run ARM64 code
     struct Library* lib = loadLibrary(cpu, path);
-    globalUnlock();
     return lib;
 }
 
@@ -81,13 +73,11 @@ uint64_t a64_library_symbol(A64Library* lib, const char* name) { return lib ? li
 
 // The JIT (jit.c): on or off, forget the translations, and a test entry
 void a64_set_jit(int on) { jitEnabled = on; }
-void a64_jit_flush(void) { globalLock(); jitFlush(); globalUnlock(); }
+void a64_jit_flush(void) { jitForget(); }
 uint64_t runAt(Cpu* cpu, uint64_t pc);
 uint64_t a64_debug_run(Cpu* cpu, uint64_t pc)
 {
-    globalLock();
     uint64_t r = runAt(cpu, pc);
-    globalUnlock();
     return r;
 }
 

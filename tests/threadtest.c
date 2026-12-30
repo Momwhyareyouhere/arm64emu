@@ -24,6 +24,17 @@ struct timespec { long tv_sec, tv_nsec; };
 int clock_gettime(int clock, struct timespec* t);
 long syscall(long number, ...);
 
+typedef struct { int data[14]; } pthread_rwlock_t;
+typedef struct { int data[8]; } sem_t;
+int pthread_rwlock_init(pthread_rwlock_t* l, const void* attr);
+int pthread_rwlock_rdlock(pthread_rwlock_t* l);
+int pthread_rwlock_wrlock(pthread_rwlock_t* l);
+int pthread_rwlock_unlock(pthread_rwlock_t* l);
+int sem_init(sem_t* s, int shared, unsigned value);
+int sem_wait(sem_t* s);
+int sem_post(sem_t* s);
+int mprotect(void* addr, unsigned long len, int prot);
+
 #define THREADS 4
 #define ROUNDS 20000
 
@@ -99,6 +110,129 @@ static void futexTimeout(const char* what, int op, int clock, long ms)
     printf("futex, %s: returned %ld, %s\n", what, r, took < atLeast ? "too early" : took > ms + 5000 ? "too late" : "in time");
 }
 
+// Read/write lock: writers change two counters together, readers must never
+// see them differ
+static pthread_rwlock_t rw;
+static long pairA, pairB, tornReads;
+static void* rwThread(void* arg)
+{
+    long id = (long)arg;
+    for (int i = 0; i < 5000; i++) {
+        if ((i + id) % 4 == 0) {
+            pthread_rwlock_wrlock(&rw);
+            pairA++;
+            pairB++;
+            pthread_rwlock_unlock(&rw);
+        } else {
+            pthread_rwlock_rdlock(&rw);
+            if (__atomic_load_n(&pairA, __ATOMIC_RELAXED) != __atomic_load_n(&pairB, __ATOMIC_RELAXED))
+                __atomic_fetch_add(&tornReads, 1, __ATOMIC_RELAXED);
+            pthread_rwlock_unlock(&rw);
+        }
+    }
+    return 0;
+}
+
+// Semaphores: two threads take turns
+static sem_t ping, pong;
+static long turns;
+static void* pongThread(void* arg)
+{
+    (void)arg;
+    for (int i = 0; i < 2000; i++) { sem_wait(&ping); turns++; sem_post(&pong); }
+    return 0;
+}
+
+// A full barrier: each side writes its own flag, then reads the other's. With
+// the barrier in between, at least one of them must see the other's write.
+static long flagA, flagB, sawA, sawB, bothMissed;
+static sem_t goA, goB, doneAB;
+static void* barrierThread(void* arg)
+{
+    int isA = (long)arg == 0;
+    for (int i = 0; i < 3000; i++) {
+        sem_wait(isA ? &goA : &goB);
+        __atomic_store_n(isA ? &flagA : &flagB, 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        long other = __atomic_load_n(isA ? &flagB : &flagA, __ATOMIC_RELAXED);
+        *(isA ? &sawB : &sawA) = other;
+        sem_post(&doneAB);
+    }
+    return 0;
+}
+
+// All other atomic operations, in four sizes
+static unsigned char bits8;
+static unsigned short count16;
+static unsigned bits32;
+static long highest;
+static void* mixedAtomics(void* arg)
+{
+    long id = (long)arg;
+    for (int i = 0; i < 5000; i++) {
+        __atomic_fetch_xor(&bits8, (unsigned char)(1 << id), __ATOMIC_SEQ_CST);     // an even number of times: 0 at the end
+        __atomic_fetch_add(&count16, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_or(&bits32, 1u << (id * 8 + i % 8), __ATOMIC_SEQ_CST);
+        long h = __atomic_load_n(&highest, __ATOMIC_RELAXED);
+        while (h < i * 10 + id && !__atomic_compare_exchange_n(&highest, &h, i * 10 + id, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {}
+    }
+    return 0;
+}
+
+// The emulator forgets its translations when code changes: do that all the
+// time while other threads run the same code
+static int stopFlushing;
+static void* flusher(void* arg)
+{
+    (void)arg;
+    unsigned long page = (unsigned long)&counter & ~4095ul;
+    while (!__atomic_load_n(&stopFlushing, __ATOMIC_RELAXED)) mprotect((void*)page, 4096, 1 | 4);   // read, execute (as it is)
+    return 0;
+}
+
+static void parallelTests(void)
+{
+    pthread_t t[THREADS], f;
+    pthread_rwlock_init(&rw, 0);
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, rwThread, (void*)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    printf("read/write lock: %ld and %ld, %ld torn reads\n", pairA, pairB, tornReads);
+
+    sem_init(&ping, 0, 0);
+    sem_init(&pong, 0, 0);
+    pthread_create(&t[0], 0, pongThread, 0);
+    for (int i = 0; i < 2000; i++) { sem_post(&ping); sem_wait(&pong); }
+    pthread_join(t[0], 0);
+    printf("semaphores: %ld turns\n", turns);
+
+    sem_init(&goA, 0, 0);
+    sem_init(&goB, 0, 0);
+    sem_init(&doneAB, 0, 0);
+    for (long i = 0; i < 2; i++) pthread_create(&t[i], 0, barrierThread, (void*)i);
+    for (int i = 0; i < 3000; i++) {
+        flagA = flagB = 0;
+        sem_post(&goA);
+        sem_post(&goB);
+        sem_wait(&doneAB);
+        sem_wait(&doneAB);
+        if (!sawA && !sawB) bothMissed++;
+    }
+    for (int i = 0; i < 2; i++) pthread_join(t[i], 0);
+    printf("barrier: both sides missed the other's write %ld times\n", bothMissed);
+
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, mixedAtomics, (void*)i);
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    printf("other atomics: %d %d %#x %ld\n", bits8, count16, bits32, highest);
+
+    withLock = withAtomics = 0;
+    pthread_create(&f, 0, flusher, 0);
+    for (long i = 0; i < THREADS; i++) pthread_create(&t[i], 0, counter, (void*)(i + 1));
+    for (int i = 0; i < THREADS; i++) pthread_join(t[i], 0);
+    __atomic_store_n(&stopFlushing, 1, __ATOMIC_RELAXED);
+    pthread_join(f, 0);
+    printf("while code changes: %ld with a mutex, %ld with atomics\n", withLock, withAtomics);
+}
+
 long thread_main(long n)
 {
     (void)n;
@@ -144,5 +278,6 @@ long thread_main(long n)
     futexTimeout("monotonic time", 0x89, 1, 50);
     futexTimeout("real time", 0x189, 0, 50);
     futexTimeout("time already past", 0x89, 1, -50);
+    parallelTests();
     return results;
 }

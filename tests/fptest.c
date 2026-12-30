@@ -456,6 +456,28 @@ void _start(void)
         line("fmaxv with NaN", maxB.u, 8);
     }
 
+    // The same for neighbouring pairs (fmaxp, fminp, fmaxnmp, fminnmp)
+    {
+        static const u32 a[4] = {0x3fc00000, 0x80000000, 0x40e80000, 0};            // 1.5, -0, 7.25, +0
+        static const u32 b[4] = {0xc0400000, 0x7fc00000, 0x40000000, 0xc1000000};   // -3, NaN, 2, -8
+        u64 r[5][2];
+#if defined(__aarch64__)
+        __asm__("ld1 {v0.4s}, [%[a]]\n ld1 {v1.4s}, [%[b]]\n"
+                "fmaxp v2.4s, v0.4s, v1.4s\n fminp v3.4s, v0.4s, v1.4s\n"
+                "fmaxnmp v4.4s, v0.4s, v1.4s\n fminnmp v5.4s, v0.4s, v1.4s\n fminp v6.2s, v0.2s, v1.2s\n"
+                "st1 {v2.2d, v3.2d, v4.2d, v5.2d}, [%[r]]\n str q6, [%[r], #64]\n"
+                : : [a] "r"(a), [b] "r"(b), [r] "r"(r) : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "memory");
+#else
+        static const u64 byTheRules[5][2] = {
+            {0x40e800003fc00000, 0x400000007fc00000}, {0x0000000080000000, 0xc10000007fc00000},
+            {0x40e800003fc00000, 0x40000000c0400000}, {0x0000000080000000, 0xc1000000c0400000},
+            {0x7fc0000080000000, 0},
+        };
+        for (int i = 0; i < 5; i++) for (int k = 0; k < 2; k++) r[i][k] = byTheRules[i][k];
+#endif
+        for (int i = 0; i < 5; i++) { line("pairwise max/min, low", r[i][0], 16); line("pairwise max/min, high", r[i][1], 16); }
+    }
+
     // casp (LSE compare-and-swap of a register pair): one that matches (memory
     // changes) and one that does not; both return the old values
     {

@@ -11,7 +11,7 @@ FPFLAGS = -O3 -ffreestanding -fno-stack-protector -fno-math-errno -ffp-contract=
           -nostdlib -static -fuse-ld=lld -Wl,-e,_start
 
 LIBTESTS = tests/arm64/libhelper.so tests/arm64/libdemo.so tests/native/libhelper.so tests/native/libdemo.so tests/native/rundemo \
-           tests/arm64/libthreadtest.so tests/native/libthreadtest.so tests/arm64/libapitest.so tests/native/apitest
+           tests/arm64/libthreadtest.so tests/arm64/libthreadtest81.so tests/native/libthreadtest.so tests/arm64/libapitest.so tests/native/apitest
 
 all: arm64emu libarm64emu.a tests/hello tests/fptest-v80 tests/fptest-v81 tests/fptest-native $(LIBTESTS)
 
@@ -43,6 +43,10 @@ tests/native/libdemo.so: tests/libdemo.c tests/native/libhelper.so
 tests/arm64/libthreadtest.so: tests/threadtest.c
 	mkdir -p tests/arm64
 	$(TESTCC) -march=armv8-a $(SOFLAGS) -nostdlib -fuse-ld=lld -o $@ $<
+# The same with the single-instruction atomics (ARMv8.1)
+tests/arm64/libthreadtest81.so: tests/threadtest.c
+	mkdir -p tests/arm64
+	$(TESTCC) -march=armv8.1-a $(SOFLAGS) -nostdlib -fuse-ld=lld -o $@ $<
 tests/native/libthreadtest.so: tests/threadtest.c
 	mkdir -p tests/native
 	clang $(SOFLAGS) -o $@ $< -lpthread
@@ -89,6 +93,11 @@ test: all tests/native/jittest
 	./tests/native/rundemo ./tests/native/libthreadtest.so thread_main > tests/thread-expected.txt
 	timeout 60 ./arm64emu --lib tests/arm64/libthreadtest.so --call thread_main > tests/thread-out.txt
 	diff tests/thread-expected.txt tests/thread-out.txt && echo "thread test: same as the PC"
+	for i in 1 2 3 4 5; do for l in libthreadtest libthreadtest81; do \
+		timeout 60 ./arm64emu --lib tests/arm64/$$l.so --call thread_main > tests/thread-out.txt; \
+		diff tests/thread-expected.txt tests/thread-out.txt || exit 1; done; done; echo "thread test, 10 more times: same as the PC"
+	ARM64EMU_JIT=0 timeout 60 ./arm64emu --lib tests/arm64/libthreadtest.so --call thread_main > tests/thread-out.txt
+	diff tests/thread-expected.txt tests/thread-out.txt && echo "thread test without the JIT: same as the PC"
 	./tests/native/apitest tests/arm64/libapitest.so > tests/api-out.txt
 	diff tests/api-expected.txt tests/api-out.txt && echo "library interface test: as expected"
 

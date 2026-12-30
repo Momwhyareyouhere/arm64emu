@@ -6,13 +6,14 @@
 //    Hot spots show up as guest addresses (library + offset; disassemble with
 //    llvm-objdump). A thread spinning while it waits shows up as one address.
 //  - host calls: how often each imported function is called.
-//  - lock handovers per second and the process's CPU use: how much time goes
-//    into switching between emulated threads instead of running them.
+//  - the process's CPU use (of one core: with four busy threads 400%).
 //
-// Every 30 seconds a report goes to stderr. Only the holder of the global lock
-// runs ARM64 code and calls these functions, so no atomics are needed.
+// Every 30 seconds a report goes to stderr. All emulated threads call these
+// functions at the same time: host calls are counted with atomics, samples
+// under a mutex.
 
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,7 @@ static uint64_t samples, lostSamples;
 static uint64_t hostCalls[MAX_HOST_STUBS], hostCallsTotal;
 
 static double lastReport, lastCpu;
-static uint64_t lastInstructions, lastHandovers, lastHostCalls;
+static uint64_t lastInstructions, lastHostCalls;
 
 static double wallNow(void)
 {
@@ -62,8 +63,8 @@ int profileEnabled(void)
 
 void profileHostCall(int stub)
 {
-    if (stub >= 0 && stub < MAX_HOST_STUBS) hostCalls[stub]++;
-    hostCallsTotal++;
+    if (stub >= 0 && stub < MAX_HOST_STUBS) __atomic_fetch_add(&hostCalls[stub], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&hostCallsTotal, 1, __ATOMIC_RELAXED);
 }
 
 static void report(double now)
@@ -71,9 +72,8 @@ static void report(double now)
     extern volatile uint64_t totalInstructions;
     double wall = now - lastReport, cpu = cpuNow();
     fprintf(stderr, "\n=== arm64emu profile (last %.0f s) ===\n", wall);
-    fprintf(stderr, "  %.1f M instructions/s, %.0f lock handovers/s, %.0f host calls/s, process CPU %.0f%% (of one core)\n",
+    fprintf(stderr, "  %.1f M instructions/s, %.0f host calls/s, process CPU %.0f%% (of one core)\n",
             (double)(totalInstructions - lastInstructions) / wall / 1e6,
-            (double)(lockHandovers - lastHandovers) / wall,
             (double)(hostCallsTotal - lastHostCalls) / wall,
             100.0 * (cpu - lastCpu) / wall);
     {
@@ -116,13 +116,14 @@ static void report(double now)
     lastReport = now;
     lastCpu = cpu;
     lastInstructions = totalInstructions;
-    lastHandovers = lockHandovers;
     lastHostCalls = hostCallsTotal;
 }
 
 void profileSample(Cpu* cpu)
 {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint64_t pc = cpu->pc;
+    pthread_mutex_lock(&lock);
     uint32_t i = (uint32_t)((pc >> 2) * 0x9e3779b1u) & (SLOTS - 1);
     for (int probe = 0; probe < 64; probe++, i = (i + 1) & (SLOTS - 1)) {
         if (slotPc[i] == pc) { slotCount[i]++; break; }
@@ -133,4 +134,5 @@ void profileSample(Cpu* cpu)
         double now = wallNow();
         if (now - lastReport >= 30.0) report(now);
     }
+    pthread_mutex_unlock(&lock);
 }

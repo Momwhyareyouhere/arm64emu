@@ -13,9 +13,10 @@ typedef int (*JitFn)(Cpu* cpu);       // runs a block (and the blocks it jumps t
 extern int jitEnabled;                // ARM64EMU_JIT=0 turns it off
 extern uint64_t jitInstructions;      // instructions run as translated code (for the statistics)
 
-JitFn jitBlock(uint64_t pc);          // the block that starts at pc (translated on first use); NULL: interpret
+// These two only between enterCode and leaveCode (threads.h):
+JitFn jitBlock(Cpu* cpu, uint64_t pc);   // the block that starts at pc (translated on first use); NULL: interpret
 void jitLink(Cpu* cpu);               // after a block: lets the jump it left by go straight to the next block
-void jitFlush(void);                  // forget all translations
+void jitForget(void);                 // forget all translations (outside translated code)
 void jitMemoryChanged(uint64_t addr, uint64_t len);   // unmapped or made executable: flushes if code from there was translated
 extern uint64_t jitFlushes, jitBlocksTranslated, jitTranslateNs;      // (for the profiler)
 int jitTranslatable(uint32_t insn, uint64_t pc);   // whether the JIT knows this instruction (tests)

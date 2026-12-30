@@ -1,18 +1,14 @@
 // threads.c: threads for ARM64 code.
 //
 // Every ARM64 thread is a real thread on the PC, with its own registers (Cpu)
-// and stack. But only one of them runs ARM64 code at a time: it has to hold
-// the "global lock". Every few thousand instructions the running thread
-// passes the lock on, so all threads make progress. Threads that wait (for a
-// lock, a condition, sleep or a file) give the lock away while waiting.
-//
-// Why only one at a time? The emulated memory is shared, and ARM64's atomic
-// instructions must not be interrupted halfway. With one runner, the
-// emulator's simple atomics stay correct, and locks can be built on plain
-// memory. (Many cores at once would be a later speed-up.)
-//
-// The lock is a "ticket lock": like a ticket machine at a counter, threads are
-// served in the order they asked, so no thread waits forever.
+// and stack, and they all run at the same time, on as many processor cores as
+// the PC has. That works because
+// - ARM64's atomic instructions become the PC's atomic instructions (emu.c),
+// - a PC keeps memory accesses in a stricter order than ARM64 asks for; only
+//   the full barriers (dmb ish) need an instruction of their own,
+// - locks, conditions and semaphores wait with the PC's futex system call.
+// Only when the translated code is thrown away (jitFlush, rare) do all threads
+// have to leave it first: see "running translated code" below.
 //
 // The ARM64 code's pthread objects (mutexes, conditions ...) live in its own
 // memory. Their layout here is our own; only the "zero = ready to use" rule
@@ -27,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,91 +35,59 @@
 #define PTR(n) ((void*)(uintptr_t)cpu->x[n])
 #define RET(v) (cpu->x[0] = (uint64_t)(v))
 
-// ------------------------------------------------------------ the global lock
+// ------------------------------------------------------------ waiting
 
-static pthread_mutex_t gm = PTHREAD_MUTEX_INITIALIZER;
-// One wake-up slot per ticket (modulo TURN_SLOTS): a handover wakes only the
-// thread whose ticket is next, not every waiting thread (with ~50 threads,
-// a broadcast woke dozens of them per handover, and all but one went back to
-// sleep at once). Two waiters share a slot only when 64 tickets apart.
-#define TURN_SLOTS 64
-static pthread_cond_t turnChanged[TURN_SLOTS];
-static pthread_once_t turnOnce = PTHREAD_ONCE_INIT;
-static void initTurnSlots(void) { for (int i = 0; i < TURN_SLOTS; i++) pthread_cond_init(&turnChanged[i], NULL); }
-static pthread_cond_t somethingHappened = PTHREAD_COND_INITIALIZER;  // an unlock, signal, post or thread end
-static uint64_t nextTicket, nowServing, events;
-volatile int threadsWaiting;          // read by the run loop: does anyone want a turn?
-uint64_t lockHandovers;               // counts turns; used for exclusive load/store (ldxr/stxr)
-
-// Called with gm held: wait for our turn
-static void takeTurnLocked(void)
+// Waits while *addr is `value`, until another thread wakes this address (or
+// until `deadline` on `clock`). 0, or the error (ETIMEDOUT, EAGAIN, EINTR).
+static int futexWait(uint32_t* addr, uint32_t value, const struct timespec* deadline, int clock)
 {
-    uint64_t t = nextTicket++;
-    __atomic_add_fetch(&threadsWaiting, 1, __ATOMIC_RELAXED);
-    while (nowServing != t) pthread_cond_wait(&turnChanged[t % TURN_SLOTS], &gm);
-    __atomic_sub_fetch(&threadsWaiting, 1, __ATOMIC_RELAXED);
-    lockHandovers++;
+    int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (clock == CLOCK_REALTIME ? FUTEX_CLOCK_REALTIME : 0);
+    int saved = errno;
+    int r = syscall(SYS_futex, addr, op, value, deadline, NULL, FUTEX_BITSET_MATCH_ANY) < 0 ? errno : 0;
+    errno = saved;
+    return r;
 }
-static void giveTurnLocked(void)
+static void futexWake(uint32_t* addr, int count)
 {
-    nowServing++;
-    pthread_cond_broadcast(&turnChanged[nowServing % TURN_SLOTS]);   // (usually exactly one waiter)
+    int saved = errno;
+    syscall(SYS_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, count, NULL, NULL, 0);
+    errno = saved;
 }
 
-void globalLock(void)
-{
-    pthread_once(&turnOnce, initTurnSlots);
-    pthread_mutex_lock(&gm);
-    takeTurnLocked();
-    pthread_mutex_unlock(&gm);
-}
-void globalUnlock(void)
-{
-    pthread_mutex_lock(&gm);
-    giveTurnLocked();
-    pthread_mutex_unlock(&gm);
-}
-// Let a waiting thread run (called from the run loop now and then)
-void globalYield(void)
-{
-    pthread_mutex_lock(&gm);
-    giveTurnLocked();
-    takeTurnLocked();
-    pthread_mutex_unlock(&gm);
-}
+#define LOAD(p) __atomic_load_n(p, __ATOMIC_SEQ_CST)
+#define STORE(p, v) __atomic_store_n(p, v, __ATOMIC_SEQ_CST)
+#define CAS(p, old, new) __sync_bool_compare_and_swap(p, old, new)
 
-// Something other threads may wait for has happened (a mutex was unlocked ...)
-static void announce(void)
-{
-    pthread_mutex_lock(&gm);
-    events++;
-    pthread_cond_broadcast(&somethingHappened);
-    pthread_mutex_unlock(&gm);
-}
+// ------------------------------------------------- running translated code
+//
+// A thread marks itself (cpu->inCode) while it runs translated code. jitFlush
+// must not write over code that someone still runs: it asks all threads to
+// stay out and waits until they have left, which each does after at most ~4096
+// instructions. Never wait for anything while inCode is set.
 
-// Gives up the turn until something happens (or until `deadline`, if given),
-// then waits for a turn again. Returns 0, or ETIMEDOUT.
-static int waitForEvent(const struct timespec* deadline)
+static pthread_mutex_t listLock = PTHREAD_MUTEX_INITIALIZER;
+static int codeClosed;                       // set while the translations are being thrown away
+static pthread_mutex_t doorLock = PTHREAD_MUTEX_INITIALIZER;   // held for as long as codeClosed is set
+
+void enterCode(Cpu* cpu)
 {
-    int result = 0;
-    pthread_mutex_lock(&gm);
-    uint64_t seen = events;
-    giveTurnLocked();
-    while (events == seen) {
-        if (!deadline) pthread_cond_wait(&somethingHappened, &gm);
-        else if (pthread_cond_timedwait(&somethingHappened, &gm, deadline) == ETIMEDOUT) { result = ETIMEDOUT; break; }
+    for (;;) {
+        STORE(&cpu->inCode, 1);
+        if (!LOAD(&codeClosed)) return;
+        STORE(&cpu->inCode, 0);
+        pthread_mutex_lock(&doorLock);       // until it is open again
+        pthread_mutex_unlock(&doorLock);
     }
-    takeTurnLocked();
-    pthread_mutex_unlock(&gm);
-    return result;
 }
+void leaveCode(Cpu* cpu) { __atomic_store_n(&cpu->inCode, 0, __ATOMIC_RELEASE); }
 
 // --------------------------------------------------------------- threads
 
 typedef struct Thread {
     Cpu cpu;
     uint64_t start, arg, result;
-    int tid, finished, detached;
+    int tid, detached;
+    uint32_t finished;
     uint64_t keyValues[MAX_KEYS];
     void* stack;
     size_t stackSize;
@@ -129,6 +95,7 @@ typedef struct Thread {
     // slot -1 sits just before it. Code compiled for Android reads its stack
     // guard from slot 5 at the start of most functions.
     uint64_t tlsSlots[16];
+    struct Thread *listNext, *listPrevious;
 } Thread;
 
 // A thread is found from its registers: the Cpu is the first member of Thread.
@@ -141,20 +108,49 @@ static Thread* me(Cpu* cpu) { return (Thread*)cpu; }
 
 extern uint64_t stackGuard;   // hostlib.c: the value of __stack_chk_guard
 
-// Fills the Android thread slots and points TPIDR_EL0 at them
-// Every thread, for a64_dump_threads (never removed: a finished thread just says so)
-#define MAX_LISTED 1024
-static Thread* allThreads[MAX_LISTED];
-static int allThreadCount;
+// All threads that exist, for a64_dump_threads and jitFlush
+static Thread* allThreads;
 
+// Closes the door to the translated code and waits until everyone is out.
+// The caller holds the JIT's lock and is outside itself.
+void closeCode(void)
+{
+    pthread_mutex_lock(&doorLock);
+    STORE(&codeClosed, 1);
+    pthread_mutex_lock(&listLock);
+    for (Thread* t = allThreads; t; t = t->listNext)
+        for (int i = 0; LOAD(&t->cpu.inCode); i++) {
+            if (i < 100) __builtin_ia32_pause();
+            else usleep(20);
+        }
+    pthread_mutex_unlock(&listLock);
+}
+void openCode(void)
+{
+    STORE(&codeClosed, 0);
+    pthread_mutex_unlock(&doorLock);
+}
+
+// Fills the Android thread slots and points TPIDR_EL0 at them
 static void setupTls(Thread* t)
 {
-    int slot = __atomic_fetch_add(&allThreadCount, 1, __ATOMIC_RELAXED);
-    if (slot < MAX_LISTED) __atomic_store_n(&allThreads[slot], t, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&listLock);
+    t->listNext = allThreads;
+    if (allThreads) allThreads->listPrevious = t;
+    allThreads = t;
+    pthread_mutex_unlock(&listLock);
     uint64_t* slot0 = &t->tlsSlots[1];          // slots -1 .. 14
     slot0[1] = (uint64_t)(uintptr_t)t;          // TLS_SLOT_THREAD_ID: the thread
     slot0[5] = stackGuard;                      // TLS_SLOT_STACK_GUARD
     t->cpu.tpidr = (uint64_t)(uintptr_t)slot0;
+}
+
+static void forgetThread(Thread* t)
+{
+    pthread_mutex_lock(&listLock);
+    if (t->listPrevious) t->listPrevious->listNext = t->listNext; else allThreads = t->listNext;
+    if (t->listNext) t->listNext->listPrevious = t->listPrevious;
+    pthread_mutex_unlock(&listLock);
 }
 
 // The thread id the ARM64 code sees (gettid)
@@ -204,13 +200,11 @@ static void* threadMain(void* p)
     // This PC thread only carries ARM64 code: it must never be cancelled
     // (glibc would unwind through the emulator's frames, which cannot work).
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-    globalLock();
     catchCrashesHere(&t->cpu);
     uint64_t arg = t->arg;
     t->result = callGuest(&t->cpu, t->start, &arg, 1);
-    t->finished = 1;
-    globalUnlock();
-    announce();                           // wake up pthread_join
+    STORE(&t->finished, 1);               // (after this, pthread_join may free it)
+    futexWake(&t->finished, 1000);
     return NULL;
 }
 
@@ -260,8 +254,9 @@ static void t_create(Cpu* cpu)            // pthread_create(pthread_t* out, attr
 static void t_join(Cpu* cpu)              // pthread_join(thread, void** result)
 {
     Thread* t = PTR(0);
-    while (!t->finished) waitForEvent(NULL);
+    while (!LOAD(&t->finished)) futexWait(&t->finished, 0, NULL, CLOCK_MONOTONIC);
     if (X(1)) *(uint64_t*)PTR(1) = t->result;
+    forgetThread(t);
     munmap(t->stack, t->stackSize);
     free(t);
     RET(0);
@@ -296,21 +291,25 @@ static void t_setspecific(Cpu* cpu)
 
 static void t_once(Cpu* cpu)              // pthread_once(int* once, void (*fn)(void))
 {
-    int* once = PTR(0);
-    while (*once == 1) waitForEvent(NULL);   // another thread is running it right now
-    if (*once == 0) {
-        *once = 1;
+    uint32_t* once = PTR(0);              // 0: not yet, 1: a thread is running it right now, 2: done
+    for (;;) {
+        uint32_t state = LOAD(once);
+        if (state == 2) break;
+        if (state == 1) { futexWait(once, 1, NULL, CLOCK_MONOTONIC); continue; }
+        if (!CAS(once, 0, 1)) continue;
         callGuest(cpu, X(1), NULL, 0);
-        *once = 2;
-        announce();
+        STORE(once, 2);
+        futexWake(once, 1000);
+        break;
     }
     RET(0);
 }
 
 // ----------------------------------------------------------------- mutexes
 //
-// Word 0: type in bits 14-15 (0 normal, 1 recursive, 2 error-checking), bit 0 = locked
+// Word 0: type in bits 14-15 (0 normal, 1 recursive, 2 error-checking).
 // Word 1: the owner's thread id. Word 2: how often a recursive mutex is locked.
+// Word 3: 0 free, 1 locked, 2 locked and someone may be waiting.
 
 static void t_mutexattr_init(Cpu* cpu) { *(uint64_t*)PTR(0) = 0; RET(0); }
 static void t_mutexattr_settype(Cpu* cpu) { *(uint64_t*)PTR(0) = X(1) & 3; RET(0); }
@@ -321,42 +320,57 @@ static void t_mutex_init(Cpu* cpu)
     if (X(1)) m[0] = (uint32_t)((*(uint64_t*)PTR(1) & 3) << 14);
     RET(0);
 }
+static int mutexType(const uint32_t* m) { return (m[0] >> 14) & 3; }
+
 static int tryLock(Cpu* cpu, uint32_t* m)
 {
-    int tid = me(cpu)->tid, type = (m[0] >> 14) & 3;
-    if (!(m[0] & 1)) { m[0] |= 1; m[1] = (uint32_t)tid; m[2] = 1; return 0; }
-    if ((int)m[1] == tid) {
-        if (type == 1) { m[2]++; return 0; }
-        if (type == 2) return EDEADLK;
+    uint32_t tid = (uint32_t)me(cpu)->tid;
+    if (CAS(&m[3], 0, 1)) { __atomic_store_n(&m[1], tid, __ATOMIC_RELAXED); m[2] = 1; return 0; }
+    if (__atomic_load_n(&m[1], __ATOMIC_RELAXED) == tid) {   // (only this thread itself writes its id there)
+        if (mutexType(m) == 1) { m[2]++; return 0; }
+        if (mutexType(m) == 2) return EDEADLK;
     }
     return EBUSY;
 }
-static void t_mutex_lock(Cpu* cpu)
+// clock and deadline: for a lock that gives up at some point
+static int lockMutex(Cpu* cpu, uint32_t* m, const struct timespec* deadline, int clock)
 {
-    uint32_t* m = PTR(0);
-    int r;
-    while ((r = tryLock(cpu, m)) == EBUSY) waitForEvent(NULL);
-    RET(r);
+    int r = tryLock(cpu, m);
+    if (r != EBUSY) return r;
+    for (int i = 0; i < 100; i++) {       // most locks are held only for a moment
+        __builtin_ia32_pause();
+        if (LOAD(&m[3]) == 0 && (r = tryLock(cpu, m)) != EBUSY) return r;
+    }
+    while (__atomic_exchange_n(&m[3], 2, __ATOMIC_SEQ_CST) != 0)
+        if (futexWait(&m[3], 2, deadline, clock) == ETIMEDOUT) return ETIMEDOUT;
+    __atomic_store_n(&m[1], (uint32_t)me(cpu)->tid, __ATOMIC_RELAXED);
+    m[2] = 1;
+    return 0;
 }
-static void t_mutex_trylock(Cpu* cpu) { RET(tryLock(cpu, PTR(0))); }
-static void unlockMutex(uint32_t* m)
+static void releaseMutex(uint32_t* m)
 {
-    if (((m[0] >> 14) & 3) == 1 && --m[2] > 0) return;
-    m[0] &= ~1u;
-    m[1] = 0;
-    announce();
+    __atomic_store_n(&m[1], 0, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&m[3], 0, __ATOMIC_SEQ_CST) == 2) futexWake(&m[3], 1);
+}
+static void t_mutex_lock(Cpu* cpu) { RET(lockMutex(cpu, PTR(0), NULL, CLOCK_MONOTONIC)); }
+static void t_mutex_timedlock(Cpu* cpu) { RET(lockMutex(cpu, PTR(0), PTR(1), CLOCK_REALTIME)); }
+static void t_mutex_trylock(Cpu* cpu)
+{
+    int r = tryLock(cpu, PTR(0));
+    RET(r == EDEADLK ? EBUSY : r);
 }
 static void t_mutex_unlock(Cpu* cpu)
 {
     uint32_t* m = PTR(0);
-    if (!(m[0] & 1) || (int)m[1] != me(cpu)->tid) { RET(EPERM); return; }
-    unlockMutex(m);
+    if (LOAD(&m[3]) == 0 || __atomic_load_n(&m[1], __ATOMIC_RELAXED) != (uint32_t)me(cpu)->tid) { RET(EPERM); return; }
+    if (mutexType(m) != 1 || --m[2] == 0) releaseMutex(m);
     RET(0);
 }
 
 // --------------------------------------------------------- condition variables
 //
-// Word 0: a counter that goes up with every signal. Word 1: the clock for timeouts.
+// Word 0: a counter that goes up with every signal. Word 1: the clock for
+// timeouts. Word 2: how many threads wait.
 
 static void t_condattr_init(Cpu* cpu) { *(uint64_t*)PTR(0) = CLOCK_REALTIME; RET(0); }
 static void t_condattr_setclock(Cpu* cpu) { *(uint64_t*)PTR(0) = X(1); RET(0); }
@@ -367,119 +381,149 @@ static void t_cond_init(Cpu* cpu)
     c[1] = X(1) ? (uint32_t)*(uint64_t*)PTR(1) : CLOCK_REALTIME;
     RET(0);
 }
-static int condWait(Cpu* cpu, const struct timespec* guestDeadline)
+static int condWait(Cpu* cpu, const struct timespec* deadline)
 {
     uint32_t* c = PTR(0);
     uint32_t* m = PTR(1);
-    uint32_t seen = c[0];
-    struct timespec deadline;
-    if (guestDeadline) {
-        // The PC waits with CLOCK_REALTIME: turn a monotonic deadline into a real-time one
-        deadline = *guestDeadline;
-        if (c[1] == CLOCK_MONOTONIC) {
-            struct timespec mono, real;
-            clock_gettime(CLOCK_MONOTONIC, &mono);
-            clock_gettime(CLOCK_REALTIME, &real);
-            int64_t ns = (deadline.tv_sec - mono.tv_sec) * 1000000000ll + (deadline.tv_nsec - mono.tv_nsec);
-            int64_t t = real.tv_sec * 1000000000ll + real.tv_nsec + ns;
-            deadline.tv_sec = t / 1000000000ll;
-            deadline.tv_nsec = t % 1000000000ll;
-        }
-    }
-    int type = (m[0] >> 14) & 3;
+    __sync_fetch_and_add(&c[2], 1);
+    uint32_t seen = LOAD(&c[0]);
     uint32_t depth = m[2];
-    m[2] = 1;
-    unlockMutex(m);
-    int r = 0;
-    while (c[0] == seen && r == 0) r = waitForEvent(guestDeadline ? &deadline : NULL);
-    while (tryLock(cpu, m) == EBUSY) waitForEvent(NULL);
-    if (type == 1) m[2] = depth;
-    return r;
+    releaseMutex(m);
+    int r = futexWait(&c[0], seen, deadline, c[1] == CLOCK_MONOTONIC ? CLOCK_MONOTONIC : CLOCK_REALTIME);
+    __sync_fetch_and_sub(&c[2], 1);
+    lockMutex(cpu, m, NULL, CLOCK_MONOTONIC);
+    m[2] = depth;
+    return r == ETIMEDOUT ? ETIMEDOUT : 0;     // (waking up for no reason is allowed: programs check again)
 }
 static void t_cond_wait(Cpu* cpu) { RET(condWait(cpu, NULL)); }
 static void t_cond_timedwait(Cpu* cpu) { RET(condWait(cpu, PTR(2))); }
-static void t_cond_signal(Cpu* cpu) { ((uint32_t*)PTR(0))[0]++; announce(); RET(0); }
+static void wakeCond(uint32_t* c, int count)
+{
+    __sync_fetch_and_add(&c[0], 1);
+    if (LOAD(&c[2])) futexWake(&c[0], count);
+}
+static void t_cond_signal(Cpu* cpu) { wakeCond(PTR(0), 1); RET(0); }
+static void t_cond_broadcast(Cpu* cpu) { wakeCond(PTR(0), 1 << 30); RET(0); }
 
 // ---------------------------------------------------------- read/write locks
 //
-// Word 0: number of readers. Word 1: the writer's thread id (0 = none).
+// Word 0: number of readers, or WRITING. Word 1: the writer's thread id.
+// Word 2: a counter that goes up when the lock becomes free. Word 3: how many wait.
 
+#define WRITING 0x80000000u
 static void t_rwlock_init(Cpu* cpu) { memset(PTR(0), 0, 56); RET(0); }
-static void t_rwlock_rdlock(Cpu* cpu)
+static int tryRead(Cpu* cpu, uint32_t* l)
 {
-    uint32_t* l = PTR(0);
-    while (l[1] && (int)l[1] != me(cpu)->tid) waitForEvent(NULL);
-    l[0]++;
-    RET(0);
+    (void)cpu;
+    uint32_t n = LOAD(&l[0]);
+    while (!(n & WRITING)) {
+        if (CAS(&l[0], n, n + 1)) return 0;
+        n = LOAD(&l[0]);
+    }
+    return EBUSY;
 }
-static void t_rwlock_wrlock(Cpu* cpu)
+static int tryWrite(Cpu* cpu, uint32_t* l)
 {
-    uint32_t* l = PTR(0);
-    while (l[1] || l[0]) waitForEvent(NULL);
-    l[1] = (uint32_t)me(cpu)->tid;
-    RET(0);
+    if (!CAS(&l[0], 0, WRITING)) return EBUSY;
+    __atomic_store_n(&l[1], (uint32_t)me(cpu)->tid, __ATOMIC_RELAXED);
+    return 0;
 }
+static int lockRw(Cpu* cpu, uint32_t* l, int (*try)(Cpu*, uint32_t*))
+{
+    for (int i = 0; i < 50; i++) {
+        if (try(cpu, l) == 0) return 0;
+        if (__atomic_load_n(&l[1], __ATOMIC_RELAXED) == (uint32_t)me(cpu)->tid) return EDEADLK;
+        __builtin_ia32_pause();
+    }
+    __sync_fetch_and_add(&l[3], 1);
+    for (;;) {
+        uint32_t seen = LOAD(&l[2]);
+        if (try(cpu, l) == 0) break;
+        futexWait(&l[2], seen, NULL, CLOCK_MONOTONIC);
+    }
+    __sync_fetch_and_sub(&l[3], 1);
+    return 0;
+}
+static void t_rwlock_rdlock(Cpu* cpu) { RET(lockRw(cpu, PTR(0), tryRead)); }
+static void t_rwlock_wrlock(Cpu* cpu) { RET(lockRw(cpu, PTR(0), tryWrite)); }
+static void t_rwlock_tryrdlock(Cpu* cpu) { RET(tryRead(cpu, PTR(0))); }
+static void t_rwlock_trywrlock(Cpu* cpu) { RET(tryWrite(cpu, PTR(0))); }
 static void t_rwlock_unlock(Cpu* cpu)
 {
     uint32_t* l = PTR(0);
-    if (l[1] == (uint32_t)me(cpu)->tid && l[0] == 0) l[1] = 0;
-    else if (l[0]) l[0]--;
-    announce();
+    uint32_t n = LOAD(&l[0]);
+    if (n == 0) { RET(EPERM); return; }
+    if (n & WRITING) {
+        __atomic_store_n(&l[1], 0, __ATOMIC_RELAXED);
+        STORE(&l[0], 0);
+        n = 0;
+    } else {
+        n = __sync_sub_and_fetch(&l[0], 1);
+    }
+    if (n == 0) {
+        __sync_fetch_and_add(&l[2], 1);
+        if (LOAD(&l[3])) futexWake(&l[2], 1 << 30);
+    }
     RET(0);
 }
 
 // --------------------------------------------------------------- semaphores
 
-static void t_sem_init(Cpu* cpu) { *(uint32_t*)PTR(0) = (uint32_t)X(2); RET(0); }
-static void t_sem_post(Cpu* cpu) { (*(uint32_t*)PTR(0))++; announce(); RET(0); }
-static void t_sem_wait(Cpu* cpu)
+// Word 0: the count. Word 1: how many threads wait.
+
+static void t_sem_init(Cpu* cpu)
 {
     uint32_t* s = PTR(0);
-    while (*s == 0) waitForEvent(NULL);
-    (*s)--;
+    s[1] = 0;
+    STORE(&s[0], (uint32_t)X(2));
     RET(0);
 }
+static void t_sem_post(Cpu* cpu)
+{
+    uint32_t* s = PTR(0);
+    __sync_fetch_and_add(&s[0], 1);
+    if (LOAD(&s[1])) futexWake(&s[0], 1);
+    RET(0);
+}
+static int trySem(uint32_t* s)
+{
+    uint32_t n = LOAD(&s[0]);
+    while (n) {
+        if (CAS(&s[0], n, n - 1)) return 1;
+        n = LOAD(&s[0]);
+    }
+    return 0;
+}
+static int waitSem(uint32_t* s, const struct timespec* deadline)
+{
+    if (trySem(s)) return 0;
+    int r = 0;
+    __sync_fetch_and_add(&s[1], 1);
+    while (!trySem(s))
+        if (futexWait(&s[0], 0, deadline, CLOCK_REALTIME) == ETIMEDOUT) { r = trySem(s) ? 0 : ETIMEDOUT; break; }
+    __sync_fetch_and_sub(&s[1], 1);
+    return r;
+}
+static void semResult(Cpu* cpu, int error) { if (error) errno = error; RET(error ? -1 : 0); }
+static void t_sem_wait(Cpu* cpu) { semResult(cpu, waitSem(PTR(0), NULL)); }
+static void t_sem_timedwait(Cpu* cpu) { semResult(cpu, waitSem(PTR(0), PTR(1))); }
+static void t_sem_trywait(Cpu* cpu) { semResult(cpu, trySem(PTR(0)) ? 0 : EAGAIN); }
+static void t_sem_getvalue(Cpu* cpu) { *(int*)PTR(1) = (int)LOAD((uint32_t*)PTR(0)); RET(0); }
 
 // --------------------------------------------------------- waiting and sleeping
 
-// futex(addr, op, value, ...): the Linux building block for locks
-long threadsFutex(uint64_t addr, int op, uint32_t value, const struct timespec* timeout)
+// futex(addr, op, value, timeout, addr2, value3): the Linux building block for
+// locks. ARM64 and the PC number its operations alike, and ARM64 addresses are
+// real addresses: the PC's own does it all. Returns the result or -errno.
+long threadsFutex(uint64_t addr, uint64_t op, uint64_t value, uint64_t timeout, uint64_t addr2, uint64_t value3)
 {
-    int cmd = op & 0x7f;
-    if (cmd == 0 || cmd == 9) {           // FUTEX_WAIT, FUTEX_WAIT_BITSET
-        if (*(volatile uint32_t*)(uintptr_t)addr != value) return -EAGAIN;
-        struct timespec deadline, *dl = NULL;
-        if (timeout) {
-            // FUTEX_WAIT gives a duration, FUTEX_WAIT_BITSET a point in time (on the
-            // monotonic clock, unless FUTEX_CLOCK_REALTIME is set). Taking the second
-            // for a duration sleeps for as long as the PC has been running: Roblox's
-            // picture stopped as soon as no other event happened to wake its threads.
-            int64_t ns = timeout->tv_sec * 1000000000ll + timeout->tv_nsec;
-            struct timespec now;
-            if (cmd == 9) {
-                clock_gettime(op & 0x100 ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
-                ns -= now.tv_sec * 1000000000ll + now.tv_nsec;
-                if (ns < 0) ns = 0;
-            }
-            clock_gettime(CLOCK_REALTIME, &now);      // the clock waitForEvent uses
-            ns += now.tv_sec * 1000000000ll + now.tv_nsec;
-            deadline.tv_sec = ns / 1000000000ll;
-            deadline.tv_nsec = ns % 1000000000ll;
-            dl = &deadline;
-        }
-        return waitForEvent(dl) == ETIMEDOUT ? -ETIMEDOUT : 0;
-    }
-    if (cmd == 1 || cmd == 10) { announce(); return value; }   // FUTEX_WAKE(_BITSET)
-    return -ENOSYS;
+    long r = syscall(SYS_futex, addr, (int)op, (uint32_t)value, timeout, addr2, (uint32_t)value3);
+    return r < 0 ? -errno : r;
 }
 
-// For host functions that block (sleep, read ...): let other threads run meanwhile
-void blockingBegin(void) { globalUnlock(); }
-void blockingEnd(void) { globalLock(); }
-
-static void t_usleep(Cpu* cpu) { blockingBegin(); int r = usleep((useconds_t)X(0)); blockingEnd(); RET(r); }
-static void t_nanosleep(Cpu* cpu) { blockingBegin(); int r = nanosleep(PTR(0), PTR(1)); blockingEnd(); RET(r); }
-static void t_sched_yield(Cpu* cpu) { globalYield(); RET(0); }
+static void t_usleep(Cpu* cpu) { RET(usleep((useconds_t)X(0))); }
+static void t_nanosleep(Cpu* cpu) { RET(nanosleep(PTR(0), PTR(1))); }
+static void t_sched_yield(Cpu* cpu) { RET(sched_yield()); }
 
 // ------------------------------------------------------------------- table
 
@@ -496,24 +540,27 @@ const ThreadFn threadFunctions[] = {
     {"pthread_condattr_init", t_condattr_init}, {"pthread_condattr_setclock", t_condattr_setclock},
     {"pthread_cond_init", t_cond_init}, {"pthread_cond_wait", t_cond_wait},
     {"pthread_cond_timedwait", t_cond_timedwait}, {"pthread_cond_signal", t_cond_signal},
-    {"pthread_cond_broadcast", t_cond_signal},
+    {"pthread_cond_broadcast", t_cond_broadcast},
     {"pthread_rwlock_init", t_rwlock_init}, {"pthread_rwlock_rdlock", t_rwlock_rdlock},
     {"pthread_rwlock_wrlock", t_rwlock_wrlock}, {"pthread_rwlock_unlock", t_rwlock_unlock},
+    {"pthread_mutex_timedlock", t_mutex_timedlock},
+    {"pthread_rwlock_tryrdlock", t_rwlock_tryrdlock}, {"pthread_rwlock_trywrlock", t_rwlock_trywrlock},
+    {"sem_timedwait", t_sem_timedwait}, {"sem_trywait", t_sem_trywait}, {"sem_getvalue", t_sem_getvalue},
     {"sem_init", t_sem_init}, {"sem_post", t_sem_post}, {"sem_wait", t_sem_wait},
     {"usleep", t_usleep}, {"nanosleep", t_nanosleep}, {"sched_yield", t_sched_yield},
     {NULL, NULL},
 };
 
 // Prints where every emulated thread is: for finding out what a hung program
-// waits for. Reads the registers without the global lock (a snapshot; a
-// running thread's values may be a moment old).
+// waits for. Reads the registers while the threads run (a snapshot; a running
+// thread's values may be a moment old).
 void a64_dump_threads(void)
 {
-    int n = allThreadCount < MAX_LISTED ? allThreadCount : MAX_LISTED;
-    fprintf(stderr, "arm64emu: %d threads, %d waiting for the global lock\n", n, threadsWaiting);
-    for (int i = 0; i < n; i++) {
-        Thread* t = __atomic_load_n(&allThreads[i], __ATOMIC_ACQUIRE);
-        if (!t) continue;
+    pthread_mutex_lock(&listLock);
+    int n = 0;
+    for (Thread* t = allThreads; t; t = t->listNext) n++;
+    fprintf(stderr, "arm64emu: %d threads\n", n);
+    for (Thread* t = allThreads; t; t = t->listNext) {
         Cpu* c = &t->cpu;
         char pcAt[160], lrAt[160];
         describeGuestAddress(c->pc, pcAt, sizeof pcAt);
@@ -524,4 +571,5 @@ void a64_dump_threads(void)
                 c->hostStub ? stubName(c->hostStub - 1) : "", (unsigned long)c->executed, pcAt, lrAt,
                 (unsigned long)c->x[0], (unsigned long)c->x[1], (unsigned long)c->x[2]);
     }
+    pthread_mutex_unlock(&listLock);
 }

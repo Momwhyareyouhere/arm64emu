@@ -20,6 +20,7 @@
 //        ARM64EMU_TRACE=1 ./arm64emu ...   prints every instruction it runs
 
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -247,8 +248,9 @@ void systemCall(Cpu* cpu)
     case 172: r = syscall(SYS_getpid); break;
     case 178: r = threadsTid(cpu); break;                           // gettid: the emulated thread's id
     case 98:                                                        // futex: wait/wake for locks (threads.c)
-        x[0] = (uint64_t)threadsFutex(x[0], (int)x[1], (uint32_t)x[2], (const struct timespec*)(uintptr_t)x[3]);
+        x[0] = (uint64_t)threadsFutex(x[0], x[1], x[2], x[3], x[4], x[5]);
         return;
+    case 270: r = syscall(SYS_process_vm_readv, x[0], x[1], x[2], x[3], x[4], x[5]); break;   // Unity: reads its own memory safely
     case 278: r = syscall(SYS_getrandom, x[0], x[1], x[2]); break;  // getrandom
     case 291: r = syscall(SYS_statx, x[0], x[1], x[2], x[3], x[4]); break;   // statx: same struct on both
     case 79: case 80: {                                             // newfstatat, fstat: struct stat differs
@@ -338,9 +340,13 @@ int classifyInstruction(uint32_t insn)
     return GROUP_FPSIMD;
 }
 
-// The registers of the thread running ARM64 code right now (only one runs at a
-// time, see threads.c): for the crash report in library mode.
-static Cpu* volatile runningCpu;
+// The registers of the ARM64 code this PC thread is running: for the crash
+// report in library mode. (A pthread key, not a __thread variable: those would
+// move Go's own thread variable in a Go program that has the emulator inside,
+// and rbxrt relies on its place.)
+static pthread_key_t runningKey;
+static pthread_once_t runningOnce = PTHREAD_ONCE_INIT;
+static void makeRunningKey(void) { pthread_key_create(&runningKey, NULL); }
 
 #ifndef ARM64EMU_LIBRARY   // loading whole programs and crash messages: only the command-line program
 // ---------------------------------------------------------------- loading
@@ -464,7 +470,7 @@ void catchCrashesHere(Cpu* cpu) { (void)cpu; }
 static struct sigaction previousSegv, previousBus;
 static void onCrashChained(int sig, siginfo_t* info, void* context)
 {
-    Cpu* c = runningCpu;
+    Cpu* c = pthread_getspecific(runningKey);
     char msg[512];
     unsigned long rip = 0;
 #if defined(__x86_64__)
@@ -522,38 +528,74 @@ volatile uint64_t totalInstructions;
 // The decode cache: for each address (its low bits), the instruction word last
 // seen there and its group. A hit needs the same word, so the answer is always
 // right: classify() depends on the word alone, and code that changes or a
-// library loaded elsewhere simply misses. Shared by all threads (only one runs
-// at a time, see threads.c).
+// library loaded elsewhere simply misses. Shared by all threads: an entry is
+// read and written in one piece.
 #define DECODE_CACHE_BITS 16
-typedef struct { uint32_t insn; uint32_t group; } DecodeEntry;
-static DecodeEntry decodeCache[1 << DECODE_CACHE_BITS];   // 512 KB
-static int decodeCacheReady;
+static uint64_t decodeCache[1 << DECODE_CACHE_BITS];      // group << 32 | insn (512 KB)
 
 static inline int decode(uint64_t pc, uint32_t insn)
 {
-    DecodeEntry* e = &decodeCache[(pc >> 2) & ((1 << DECODE_CACHE_BITS) - 1)];
-    if (e->insn != insn) {
-        e->insn = insn;
-        e->group = (uint32_t)classifyInstruction(insn);
+    uint64_t* e = &decodeCache[(pc >> 2) & ((1 << DECODE_CACHE_BITS) - 1)];
+    uint64_t v = __atomic_load_n(e, __ATOMIC_RELAXED);
+    if ((uint32_t)v != insn || !(v >> 32)) {        // (no group has number 0: an unused entry)
+        v = (uint64_t)classifyInstruction(insn) << 32 | insn;
+        __atomic_store_n(e, v, __ATOMIC_RELAXED);
     }
-    return (int)e->group;
+    return (int)(v >> 32);
 }
 
-// Every 4096 instructions or so: the count, other threads' turn, the profiler
-static __attribute__((noinline)) void everyTurn(Cpu* cpu, uint32_t count)
+// Every 4096 instructions or so: the counts, the profiler
+static __attribute__((noinline)) void everyTurn(Cpu* cpu, uint32_t count, uint32_t translated)
 {
-    totalInstructions += count;                  // (only one thread runs at a time: no atomics needed)
-    if (threadsWaiting) globalYield();
+    __atomic_fetch_add(&totalInstructions, count, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&jitInstructions, translated, __ATOMIC_RELAXED);
     if (profileEnabled()) profileSample(cpu);
 }
 
 // ---------------- atomic instructions (for threads)
 //
-// Only one thread runs ARM64 code at a time, so nothing can come between a load
-// and a store: the read-modify-write instructions are just a load, an operation
-// and a store. Shared by the interpreter and translated code (jit.c).
+// Many threads run at the same time, so these are the PC's own atomic
+// instructions. Shared by the interpreter and translated code (jit.c).
+
+#define EACH_SIZE(bytes, addr, DO)                                                       \
+    switch (bytes) {                                                                     \
+    case 1: { uint8_t* p = (uint8_t*)(uintptr_t)(addr); DO(uint8_t) } break;             \
+    case 2: { uint16_t* p = (uint16_t*)(uintptr_t)(addr); DO(uint16_t) } break;          \
+    case 4: { uint32_t* p = (uint32_t*)(uintptr_t)(addr); DO(uint32_t) } break;          \
+    default: { uint64_t* p = (uint64_t*)(uintptr_t)(addr); DO(uint64_t) } break;         \
+    }
+
+// If memory holds `old`, it becomes `new`. Returns what it held.
+static uint64_t compareAndSwap(uint64_t addr, uint64_t old, uint64_t new, int bytes)
+{
+#define DO(T) return __sync_val_compare_and_swap(p, (T)old, (T)new);
+    EACH_SIZE(bytes, addr, DO)
+#undef DO
+}
+
+// The same for 16 bytes: old[] gets what memory held. 1 if it was swapped.
+static int compareAndSwap16(uint64_t addr, uint64_t old[2], const uint64_t new[2])
+{
+    unsigned char ok;
+    __asm__ volatile("lock cmpxchg16b %1; sete %0"
+                     : "=q"(ok), "+m"(*(__int128*)(uintptr_t)addr), "+a"(old[0]), "+d"(old[1])
+                     : "b"(new[0]), "c"(new[1]) : "cc", "memory");
+    return ok;
+}
+
+static void storeOrdered(uint64_t addr, uint64_t value, int bytes)   // stlr: seen by all before any later load
+{
+#define DO(T) __atomic_store_n(p, (T)value, __ATOMIC_SEQ_CST);
+    EACH_SIZE(bytes, addr, DO)
+#undef DO
+}
 
 // Group 36: ldxr, stxr, ldaxr, stlxr, ldar, stlr, ldxp, stxp, cas(p)
+//
+// An exclusive store (stxr) must fail (report 1; the code then retries) if
+// another thread wrote there since the exclusive load (ldxr). Here it succeeds
+// if memory still holds what the load read: a value that changed and changed
+// back is not noticed, which the usual uses do not mind.
 static void executeExclusive(Cpu* cpu, uint32_t insn)
 {
     int rd = (int)bits(insn, 4, 0), rn = (int)bits(insn, 9, 5);
@@ -563,51 +605,65 @@ static void executeExclusive(Cpu* cpu, uint32_t insn)
     uint64_t addr = getReg(cpu, rn, 1);
     int bytes = 1 << size;
     if (o2 == 1 && o1 == 1) {                            // cas, casa, casl, casal: compare and swap
-        uint64_t mask = bytes == 8 ? ~0ull : (1ull << (8 * bytes)) - 1;
-        uint64_t old = load(addr, bytes);
-        if (old == (getReg(cpu, rs, 0) & mask)) store(addr, getReg(cpu, rd, 0), bytes);
+        uint64_t old = compareAndSwap(addr, getReg(cpu, rs, 0), getReg(cpu, rd, 0), bytes);
         setReg(cpu, rs, old, 0, size == 3);
     } else if (o2 == 0 && o1 == 1 && size < 2) {         // casp(a)(l): compare and swap a pair
         // size 0: two 32-bit words, 1: two 64-bit words. Compares memory with
         // rs:rs+1; if equal, stores rt:rt+1 (here rd = rt). rs:rs+1 get the old values.
         if (rt2 != 31 || (rs & 1) || (rd & 1)) fail(cpu, "unknown instruction", insn);
-        int each = size ? 8 : 4;
-        uint64_t mask = each == 8 ? ~0ull : 0xffffffffull;
-        uint64_t old1 = load(addr, each), old2 = load(addr + (uint64_t)each, each);
-        if (old1 == (getReg(cpu, rs, 0) & mask) && old2 == (getReg(cpu, rs + 1, 0) & mask)) {
-            store(addr, getReg(cpu, rd, 0), each);
-            store(addr + (uint64_t)each, getReg(cpu, rd + 1, 0), each);
+        uint64_t old[2] = {getReg(cpu, rs, 0), getReg(cpu, rs + 1, 0)};
+        uint64_t new[2] = {getReg(cpu, rd, 0), getReg(cpu, rd + 1, 0)};
+        if (size) {
+            compareAndSwap16(addr, old, new);
+        } else {
+            uint64_t was = compareAndSwap(addr, (uint32_t)old[0] | old[1] << 32, (uint32_t)new[0] | new[1] << 32, 8);
+            old[0] = (uint32_t)was;
+            old[1] = was >> 32;
         }
-        setReg(cpu, rs, old1, 0, size == 1);
-        setReg(cpu, rs + 1, old2, 0, size == 1);
+        setReg(cpu, rs, old[0], 0, size == 1);
+        setReg(cpu, rs + 1, old[1], 0, size == 1);
     } else if (o2 == 0 && o1 == 1 && size >= 2) {        // ldxp/stxp/ldaxp/stlxp: pairs
         int each = size == 3 ? 8 : 4;
         if (isLoad) {
-            setReg(cpu, rd, load(addr, each), 0, 1);
-            setReg(cpu, rt2, load(addr + (uint64_t)each, each), 0, 1);
-            cpu->exclusiveStamp = lockHandovers + 1;
+            uint64_t v[2];
+            if (each == 8) {
+                v[0] = load(addr, 8);
+                v[1] = load(addr + 8, 8);                // (if these do not belong together, the stxp fails)
+            } else {
+                uint64_t both = load(addr, 8);
+                v[0] = (uint32_t)both;
+                v[1] = both >> 32;
+            }
+            cpu->exclusiveAddr = addr;
+            cpu->exclusiveValue[0] = v[0];
+            cpu->exclusiveValue[1] = v[1];
+            setReg(cpu, rd, v[0], 0, 1);
+            setReg(cpu, rt2, v[1], 0, 1);
         } else {
-            int ok = cpu->exclusiveStamp == lockHandovers + 1;
-            if (ok) {
-                store(addr, getReg(cpu, rd, 0), each);
-                store(addr + (uint64_t)each, getReg(cpu, rt2, 0), each);
+            int ok = cpu->exclusiveAddr == addr;
+            uint64_t old[2] = {cpu->exclusiveValue[0], cpu->exclusiveValue[1]};
+            uint64_t new[2] = {getReg(cpu, rd, 0), getReg(cpu, rt2, 0)};
+            if (ok && each == 8) {
+                ok = compareAndSwap16(addr, old, new);
+            } else if (ok) {
+                uint64_t both = (uint32_t)old[0] | old[1] << 32;
+                ok = compareAndSwap(addr, both, (uint32_t)new[0] | new[1] << 32, 8) == both;
             }
             setReg(cpu, rs, ok ? 0 : 1, 0, 0);           // 0 = the store succeeded
-            cpu->exclusiveStamp = 0;
+            cpu->exclusiveAddr = 0;
         }
     } else if (o1 == 0) {                                // single register: exclusive or acquire/release
-        // An exclusive store (stxr) only succeeds if no other thread ran since
-        // the exclusive load (ldxr); otherwise it reports 1 and the code retries.
         if (isLoad) {
-            setReg(cpu, rd, load(addr, bytes), 0, 1);
-            if (o2 == 0) cpu->exclusiveStamp = lockHandovers + 1;
+            uint64_t v = load(addr, bytes);
+            if (o2 == 0) { cpu->exclusiveAddr = addr; cpu->exclusiveValue[0] = v; }
+            setReg(cpu, rd, v, 0, 1);
         } else if (o2 == 0) {
-            int ok = cpu->exclusiveStamp == lockHandovers + 1;
-            if (ok) store(addr, getReg(cpu, rd, 0), bytes);
+            uint64_t old = cpu->exclusiveValue[0];
+            int ok = cpu->exclusiveAddr == addr && compareAndSwap(addr, old, getReg(cpu, rd, 0), bytes) == old;
             setReg(cpu, rs, ok ? 0 : 1, 0, 0);
-            cpu->exclusiveStamp = 0;
+            cpu->exclusiveAddr = 0;
         } else {
-            store(addr, getReg(cpu, rd, 0), bytes);
+            storeOrdered(addr, getReg(cpu, rd, 0), bytes);
         }
     } else {
         fail(cpu, "unknown exclusive instruction", insn);
@@ -622,23 +678,33 @@ static void executeLse(Cpu* cpu, uint32_t insn)
     int rs = (int)bits(insn, 20, 16), bytes = 1 << size, width = 8 * bytes;
     uint64_t addr = getReg(cpu, rn, 1);
     uint64_t mask = bytes == 8 ? ~0ull : (1ull << width) - 1;
-    uint64_t old = load(addr, bytes), val = getReg(cpu, rs, 0) & mask, r;
+    uint64_t old = 0, val = getReg(cpu, rs, 0) & mask;
     if (isSwap) {
-        r = val;
+#define DO(T) old = __atomic_exchange_n(p, (T)val, __ATOMIC_SEQ_CST);
+        EACH_SIZE(bytes, addr, DO)
+#undef DO
+    } else if (opc == 0) {                               // add: by far the most common
+#define DO(T) old = __atomic_fetch_add(p, (T)val, __ATOMIC_SEQ_CST);
+        EACH_SIZE(bytes, addr, DO)
+#undef DO
     } else {
-        int64_t so = signExtend(old, width), sv = signExtend(val, width);
-        switch (opc) {
-        case 0: r = old + val; break;                    // add
-        case 1: r = old & ~val; break;                   // clear bits
-        case 2: r = old ^ val; break;                    // exclusive or
-        case 3: r = old | val; break;                    // set bits
-        case 4: r = so > sv ? old : val; break;          // signed maximum
-        case 5: r = so < sv ? old : val; break;          // signed minimum
-        case 6: r = old > val ? old : val; break;        // unsigned maximum
-        default: r = old < val ? old : val; break;       // unsigned minimum
+        int64_t sv = signExtend(val, width);
+        for (;;) {
+            uint64_t r;
+            old = load(addr, bytes);
+            int64_t so = signExtend(old, width);
+            switch (opc) {
+            case 1: r = old & ~val; break;                   // clear bits
+            case 2: r = old ^ val; break;                    // exclusive or
+            case 3: r = old | val; break;                    // set bits
+            case 4: r = so > sv ? old : val; break;          // signed maximum
+            case 5: r = so < sv ? old : val; break;          // signed minimum
+            case 6: r = old > val ? old : val; break;        // unsigned maximum
+            default: r = old < val ? old : val; break;       // unsigned minimum
+            }
+            if (compareAndSwap(addr, old, r, bytes) == old) break;
         }
     }
-    store(addr, r, bytes);
     setReg(cpu, rd, old, 0, size == 3);                  // rd gets the old value (st* forms use xzr)
 }
 
@@ -668,12 +734,10 @@ static void run(Cpu* cpu)
         [37] = &&g37, [38] = &&g38, [39] = &&g39, [40] = &&g40, [41] = &&g41, [42] = &&g42,
         [GROUP_FPSIMD] = &&gFpSimd
     };
-    if (!decodeCacheReady) {                         // empty entries hold word 0: give them its group
-        int g = classifyInstruction(0);
-        for (int i = 0; i < (1 << DECODE_CACHE_BITS); i++) decodeCache[i] = (DecodeEntry){0, (uint32_t)g};
-        decodeCacheReady = 1;
-    }
-    uint32_t sinceTurn = 0, insn;
+    pthread_once(&runningOnce, makeRunningKey);
+    Cpu* before = pthread_getspecific(runningKey);   // (run can be nested)
+    pthread_setspecific(runningKey, cpu);
+    uint32_t sinceTurn = 0, translated = 0, insn;
     uint64_t next;
     int sf, rd, rn, rm;
 
@@ -682,19 +746,24 @@ static void run(Cpu* cpu)
         if (cpu->returned) goto finished;                                              \
         if (jitEnabled) {               /* translated blocks, one after the other */  \
             JitFn block;                                                               \
-            while ((block = jitBlock(cpu->pc)) != NULL) {                              \
-                runningCpu = cpu;                                                      \
+            enterCode(cpu);                                                            \
+            while ((block = jitBlock(cpu, cpu->pc)) != NULL) {                         \
                 int64_t budget = 4096 - (int64_t)sinceTurn;                            \
                 cpu->jitBudget = budget;                                               \
                 block(cpu);                                                            \
                 uint32_t ran = (uint32_t)(budget - cpu->jitBudget);                    \
-                jitInstructions += ran;                                                \
+                translated += ran;                                                     \
                 jitLink(cpu);                                                          \
-                if ((sinceTurn += ran) >= 4096) { everyTurn(cpu, sinceTurn); sinceTurn = 0; } \
+                if ((sinceTurn += ran) >= 4096) {                                      \
+                    leaveCode(cpu);                                                    \
+                    everyTurn(cpu, sinceTurn, translated);                             \
+                    sinceTurn = translated = 0;                                        \
+                    enterCode(cpu);                                                    \
+                }                                                                      \
             }                                                                          \
+            leaveCode(cpu);                                                            \
         }                                                                              \
-        if (++sinceTurn >= 4096) { everyTurn(cpu, sinceTurn); sinceTurn = 0; }         \
-        runningCpu = cpu;                                                              \
+        if (++sinceTurn >= 4096) { everyTurn(cpu, sinceTurn, translated); sinceTurn = translated = 0; } \
         insn = (uint32_t)load(cpu->pc, 4);                                             \
         if (trace) fprintf(stderr, "%#10lx: %08x\n", (unsigned long)cpu->pc, insn);    \
         next = cpu->pc + 4;                                                            \
@@ -757,7 +826,8 @@ static void run(Cpu* cpu)
     g8: {   // nop and other hints
         NEXT();
     }
-    g9: {   // dmb, dsb, isb, clrex: barriers
+    g9: {   // dmb, dsb, isb: barriers
+        __sync_synchronize();
         NEXT();
     }
     g10: {   // mrs xN, tpidr_el0
@@ -1066,6 +1136,9 @@ static void run(Cpu* cpu)
         fail(cpu, "unknown instruction", insn);
 
 finished:
+    pthread_setspecific(runningKey, before);
+    __atomic_fetch_add(&totalInstructions, sinceTurn, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&jitInstructions, translated, __ATOMIC_RELAXED);
     return;
 #undef DISPATCH
 #undef DONE
@@ -1136,7 +1209,6 @@ int main(int argc, char** argv)
     Cpu* cpuPtr = threadsMainCpu();   // the main thread's registers (threads.c)
     #define cpu (*cpuPtr)
     catchCrashes(&cpu);
-    globalLock();                     // only the holder of the global lock runs ARM64 code
     if (strcmp(argv[1], "--lib") == 0) libraryMode(&cpu, argc, argv);
     cpu.pc = loadProgram(argv[1]);
     cpu.sp = setupStack(argc - 1, argv + 1);

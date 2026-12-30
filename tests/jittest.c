@@ -124,7 +124,7 @@ static void setup(Cpu* cpu, const State* s)
     cpu->sp = s->sp;
     cpu->n = s->n; cpu->z = s->z; cpu->c = s->c; cpu->v = s->v;
     cpu->executed = 0;
-    cpu->exclusiveStamp = 0;
+    cpu->exclusiveAddr = 0;
     cpu->tpidr = s->tpidr; cpu->fpsr = s->fpsr;
     memcpy(cpu->vr, s->vr, sizeof s->vr);
 }
@@ -284,6 +284,7 @@ static int rndSequence(Cpu* cpu, size_t groupCount)
         uint32_t insn = rndInsn(cpu, g, (uint64_t)(uintptr_t)&code[MIDDLE + n]);
         if (!insn) continue;
         if (isBaseKind(kind)) insn = (insn & ~(31u << 5)) | (BASE_REG << 5);
+        if (group == 36 && (insn & 0x00a00000) == 0x00200000) continue;   // pairs must be aligned, but loads and stores move the base
         uint32_t rd = insn & 31, rt2 = (insn >> 10) & 31, rs = (insn >> 16) & 31;
         if (rd == BASE_REG || rd == BASE_REG - 1 || (isBaseKind(kind) && (rt2 == BASE_REG || rs == BASE_REG || rs == BASE_REG - 1))) continue;
         // few registers: the instructions then depend on each other
@@ -324,6 +325,7 @@ int main(int argc, char** argv)
             if (isBaseKind(kind) || isIndexKind(kind)) {
                 if (rn != 31) start.x[rn] = base + (uint64_t)rndRange(0, 64);
                 else start.sp = base + (uint64_t)rndRange(0, 64) * 16;
+                if (kind == ATOMIC && rn != 31) start.x[rn] &= ~15ull;   // atomics must be aligned
             }
             if (isIndexKind(kind) && rm != 31) {
                 int option = (insn >> 13) & 7;
