@@ -686,14 +686,6 @@ static void h_strftime(Cpu* cpu) { RET(strftime(PTR(0), X(1), STR(2), PTR(3))); 
 static void h_clock(Cpu* cpu) { RET(clock()); }
 static void h_difftime(Cpu* cpu) { retDouble(cpu, difftime((time_t)X(0), (time_t)X(1))); }
 
-// The stack of the calling thread, for pthread_getattr_np + pthread_attr_getstack (an estimate)
-static void h_pthread_attr_getstack(Cpu* cpu)  // (attr, void** addr, size_t* size)
-{
-    uint64_t top = (cpu->sp + (1 << 20)) & ~0xfffull;
-    *(uint64_t*)PTR(1) = top - (8 << 20);
-    *(uint64_t*)PTR(2) = 8 << 20;
-    RET(0);
-}
 static void h_sched_prio(Cpu* cpu) { RET(0); }
 
 static void h_strerror_r(Cpu* cpu)             // POSIX version (bionic): int strerror_r(err, buf, len)
@@ -794,7 +786,7 @@ static void h_bsearch(Cpu* cpu)
 // into the jmp_buf (bionic's has 32 words; this uses 21). The stub's "ret"
 // then returns to x30: after setjmp to its caller, after longjmp to the caller
 // of the setjmp that filled the buffer, which sees the value given (1 for 0).
-// The signal mask (sigsetjmp) is not kept: the emulator delivers no signals.
+// The signal mask (sigsetjmp) is not kept.
 static void h_setjmp(Cpu* cpu)
 {
     uint64_t* b = PTR(0);
@@ -945,8 +937,7 @@ static const struct { const char* name; HostFn fn; } table[] = {
     {"__system_property_get", h_zero}, {"android_set_abort_message", h_zero},
     {"dl_iterate_phdr", dlIteratePhdr}, {"dladdr", dlAddr}, {"dlopen", dlOpen}, {"dlsym", dlSym},
     {"dlerror", dlError}, {"dlclose", dlClose},
-    {"sigaction", h_zero}, {"sigemptyset", h_zero}, {"sigaddset", h_zero}, {"signal", h_zero},
-    {"strnlen", h_strnlen}, {"strcasecmp", h_strcasecmp}, {"strncasecmp", h_strncasecmp},
+        {"strnlen", h_strnlen}, {"strcasecmp", h_strcasecmp}, {"strncasecmp", h_strncasecmp},
     {"strtoll", h_strtoll}, {"strtoull", h_strtoull}, {"strtof", h_strtof}, {"atof", h_atof}, {"atol", h_atol},
     {"isalpha", h_isalpha}, {"isdigit", h_isdigit}, {"isspace", h_isspace}, {"isalnum", h_isalnum},
     {"isxdigit", h_isxdigit}, {"isupper", h_isupper}, {"islower", h_islower}, {"isprint", h_isprint},
@@ -959,7 +950,7 @@ static const struct { const char* name; HostFn fn; } table[] = {
     {"pthread_attr_destroy", h_zero},
     {"pthread_attr_setschedparam", h_zero}, {"pthread_condattr_destroy", h_zero}, {"pthread_sigmask", h_zero},
     {"sched_getcpu", h_zero}, {"sem_destroy", h_zero},
-    {"prctl", h_zero}, {"madvise", h_zero}, {"sigfillset", h_zero},
+    {"prctl", h_zero}, {"madvise", h_zero},
     {"sigaltstack", h_zero}, {"getuid", h_zero}, {"geteuid", h_zero}, {"getppid", h_one},
     {"getpagesize", h_getpagesize}, {"memrchr", h_memrchr}, {"strcspn", h_strcspn}, {"strspn", h_strspn},
     {"strpbrk", h_strpbrk}, {"strncat", h_strncat}, {"wcslen", h_wcslen},
@@ -984,7 +975,7 @@ static const struct { const char* name; HostFn fn; } table[] = {
     {"sysinfo", h_sysinfo}, {"uname", h_uname}, {"localtime_r", h_localtime_r}, {"gmtime_r", h_gmtime_r},
     {"localtime", h_localtime}, {"gmtime", h_gmtime}, {"mktime", h_mktime}, {"strftime", h_strftime},
     {"strftime_l", h_strftime}, {"clock", h_clock}, {"difftime", h_difftime},
-    {"tzset", h_zero}, {"pthread_getattr_np", h_zero}, {"pthread_attr_getstack", h_pthread_attr_getstack},
+    {"tzset", h_zero},
     {"pthread_getschedparam", h_zero},
     {"pthread_setschedparam", h_zero}, {"sched_get_priority_max", h_sched_prio},
     {"sched_get_priority_min", h_sched_prio}, {"sched_getscheduler", h_zero}, {"sched_getparam", h_zero},
@@ -1142,13 +1133,22 @@ int hostCallIsQuick(int stub)
 
 // Remembers which host function the thread is in (for a64_dump_threads); a
 // callback can run ARM64 code that makes host calls of its own, hence the save.
-void hostCall(Cpu* cpu, int stub)
+// For the quick functions, straight from translated code: too short to matter
+// for signals (and nothing may wait there).
+void hostCallQuick(Cpu* cpu, int stub)
 {
     if (profileEnabled()) profileHostCall(stub);
     int saved = cpu->hostStub;
     cpu->hostStub = stub + 1;
     hostCallInner(cpu, stub);
     cpu->hostStub = saved;
+}
+
+void hostCall(Cpu* cpu, int stub)
+{
+    goOutside(cpu);
+    hostCallQuick(cpu, stub);
+    goInside(cpu);
 }
 
 static void hostCallInner(Cpu* cpu, int stub)

@@ -477,7 +477,7 @@ static void callC(Asm* a, void (*fn)(Cpu*, uint32_t, uint64_t), uint32_t insn, u
 static void jitHostCall(Cpu* cpu, uint32_t insn, uint64_t pc)
 {
     cpu->pc = pc + 4;
-    hostCall(cpu, (int)field(insn, 20, 5) - 1);
+    hostCallQuick(cpu, (int)field(insn, 20, 5) - 1);
 }
 
 // The shifts of add/sub and logic instructions: rcx = shift(rcx) (shiftValue)

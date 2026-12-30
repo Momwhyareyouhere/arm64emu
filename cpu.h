@@ -34,6 +34,8 @@ typedef struct {
     int inCode;           // this thread is in translated code (threads.c: enterCode)
     int hostStub;         // the host function this thread is in right now, +1 (0 = running ARM64 code)
     int64_t jitBudget;    // the JIT: instructions translated code may still run before it returns to the main loop
+    void* thread;         // the Thread these registers belong to (threads.c)
+    int outside;          // the thread is in a host function or idle: its registers stand still (threads.c: signals)
     uint64_t jitLinkSite; // the JIT: the jump a block left by, to be pointed at the next block (0 = none)
 } Cpu;
 
@@ -114,6 +116,7 @@ void executeAtomic(Cpu* cpu, uint32_t insn);
 // Calls the ARM64 function at `fn` with up to 8 integer arguments and runs it
 // until it returns. Returns its result (x0). Can be nested: a host function
 // called from ARM64 code may call back into ARM64 code (qsort's comparator).
+void resumeGuest(Cpu* cpu);                  // goes on from cpu->pc until cpu->returned is set
 uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs);
 extern uint64_t guestReturnAddress;
 Cpu* threadsMainCpu(void);                   // the main thread's Cpu (threads.c)
@@ -146,4 +149,5 @@ void hostStubSet(int stub, int kind, uint64_t value);   // what stub number `stu
 int hostIsThreadFunction(int index);          // index from hostFunctionIndex() is a threads.c function
 int hostKeepsName(const char* name);          // with an embedding program: still use the emulator's version
 void hostCall(Cpu* cpu, int stub);            // runs the host function behind a stub
+void hostCallQuick(Cpu* cpu, int stub);       // the same for hostCallIsQuick functions, from translated code
 int hostCallIsQuick(int stub);                // translated code may call it without leaving its block

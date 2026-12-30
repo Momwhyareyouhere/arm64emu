@@ -550,6 +550,7 @@ static __attribute__((noinline)) void everyTurn(Cpu* cpu, uint32_t count, uint32
     __atomic_fetch_add(&totalInstructions, count, __ATOMIC_RELAXED);
     __atomic_fetch_add(&jitInstructions, translated, __ATOMIC_RELAXED);
     if (profileEnabled()) profileSample(cpu);
+    checkSignals(cpu);
 }
 
 // ---------------- atomic instructions (for threads)
@@ -1155,8 +1156,19 @@ uint64_t runAt(Cpu* cpu, uint64_t pc)
     return cpu->pc;
 }
 
+// Goes on from where the registers are, until a function returns or a signal
+// handler waits (threads.c)
+void resumeGuest(Cpu* cpu)
+{
+    cpu->returned = 0;
+    run(cpu);
+    cpu->returned = 0;
+}
+
 uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
 {
+    int wasOutside = cpu->outside;    // called from a host function, or by the embedding program
+    if (wasOutside) goInside(cpu);
     // Keep what the ARM64 code that called us (through a host function) still needs
     uint64_t savedPc = cpu->pc, savedLr = cpu->x[30];
     for (int i = 0; i < nargs && i < 8; i++) cpu->x[i] = args[i];
@@ -1168,6 +1180,7 @@ uint64_t callGuest(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
     uint64_t result = cpu->x[0];
     cpu->pc = savedPc;
     cpu->x[30] = savedLr;
+    if (wasOutside) goOutside(cpu);
     return result;
 }
 

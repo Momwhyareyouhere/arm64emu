@@ -190,6 +190,150 @@ static void* flusher(void* arg)
     return 0;
 }
 
+// ---- stopping all threads, the way a garbage collector does it (Boehm's, in
+// Unity games): a signal whose handler reports and waits for a second one
+int pthread_kill(pthread_t t, int sig);
+pthread_t pthread_self(void);
+int pthread_getattr_np(pthread_t t, pthread_attr_t* attr);
+int pthread_attr_getstack(const pthread_attr_t* attr, void** low, unsigned long* size);
+int pthread_sigmask(int how, const void* set, void* old);
+int sigsuspend(const void* set);
+int sigfillset(void* set);
+int sigdelset(void* set, int sig);
+int sigemptyset(void* set);
+int sigaddset(void* set, int sig);
+int usleep(unsigned us);
+void qsort(void* base, unsigned long n, unsigned long size, int (*cmp)(const void*, const void*));
+#if defined(__aarch64__)
+struct sigaction { int flags; void (*handler)(int); unsigned long mask; void* restorer; };        // bionic's
+#else
+struct sigaction { void (*handler)(int); unsigned long mask[16]; int flags; void* restorer; };    // glibc's
+#endif
+int sigaction(int sig, const struct sigaction* a, struct sigaction* old);
+
+#define STOP 30
+#define GO 24
+#define KINDS 5
+#define STOPPED (2 * KINDS)
+static sem_t stopAck, never;
+static unsigned stopKey;
+static volatile int stopRound, stopEnd, wrongStack, restarts, destroyed, ready;
+static struct { volatile long count; char* volatile sp; char *low, *high; long secret; char pad[64]; } stopped[STOPPED];
+static pthread_mutex_t busyLock;
+
+static void onStop(int sig)
+{
+    (void)sig;
+    long* me = pthread_getspecific(stopKey);
+    long i = *me;
+    char here;
+    char* volatile sp = &here;
+    stopped[i].sp = sp;
+    int round = stopRound;
+    unsigned long waitMask[16];
+    sigfillset(waitMask);
+    sigdelset(waitMask, GO);
+    sem_post(&stopAck);
+    while (stopRound == round) sigsuspend(waitMask);
+    __sync_fetch_and_add(&restarts, 1);
+    sem_post(&stopAck);
+}
+static void onGo(int sig) { (void)sig; }
+static void keyGone(void* p) { (void)p; __sync_fetch_and_add(&destroyed, 1); }
+
+static int compareCounting(const void* a, const void* b)
+{
+    stopped[*(long*)pthread_getspecific(stopKey)].count++;
+    return *(const int*)a - *(const int*)b;
+}
+
+static void* stoppedThread(void* arg)
+{
+    long i = (long)arg;
+    pthread_attr_t attr;
+    void* low;
+    unsigned long size;
+    pthread_getattr_np(pthread_self(), &attr);
+    pthread_attr_getstack(&attr, &low, &size);
+    stopped[i].low = low;
+    stopped[i].high = (char*)low + size;
+    if ((char*)&i < stopped[i].low || (char*)&i >= stopped[i].high) wrongStack = 1;
+    pthread_setspecific(stopKey, &i);
+    register long secret = stopped[i].secret;
+    __sync_fetch_and_add(&ready, 1);
+    int numbers[64];
+    while (!stopEnd) {
+        switch (i % KINDS) {
+        case 0: for (int k = 0; k < 1000; k++) { stopped[i].count++; __asm__ volatile("" : "+r"(secret)); } break;   // only computes
+        case 1: stopped[i].count++; usleep(300); break;                                 // mostly asleep
+        case 2: stopped[i].count++; sem_wait(&never); break;                            // asleep all the time
+        case 3: pthread_mutex_lock(&busyLock); stopped[i].count++; pthread_mutex_unlock(&busyLock); break;
+        default:                                                                        // called back by a host function
+            for (int k = 0; k < 64; k++) numbers[k] = (k * 37) % 64;
+            qsort(numbers, 64, sizeof numbers[0], compareCounting);
+        }
+        __asm__ volatile("" : "+r"(secret));
+    }
+    return (void*)secret;
+}
+
+static void stopTheWorld(void)
+{
+    pthread_t t[STOPPED];
+    struct sigaction a, old;
+    for (unsigned k = 0; k < sizeof a; k++) ((char*)&a)[k] = 0;
+    sigfillset(&a.mask);
+    a.handler = onStop;
+    a.flags = 0x10000000;       // SA_RESTART
+    sigaction(STOP, &a, 0);
+    a.handler = onGo;
+    sigaction(GO, &a, 0);
+    sigaction(GO, 0, &old);
+    printf("stop the world: handler kept: %d\n", old.handler == onGo);
+    sem_init(&stopAck, 0, 0);
+    sem_init(&never, 0, 0);
+    pthread_mutex_init(&busyLock, 0);
+    pthread_key_create(&stopKey, keyGone);
+    for (long i = 0; i < STOPPED; i++) {
+        stopped[i].secret = 0x5ec4e70000000000 + i * 0x1111;
+        pthread_create(&t[i], 0, stoppedThread, (void*)i);
+    }
+    while (ready < STOPPED) usleep(100);
+    long moved = 0, notFound = 0, stuck = 0, first[STOPPED];
+    for (int i = 0; i < STOPPED; i++) first[i] = stopped[i].count;
+    for (int round = 0; round < 200; round++) {
+        for (int i = 0; i < STOPPED; i++) pthread_kill(t[i], STOP);
+        for (int i = 0; i < STOPPED; i++) sem_wait(&stopAck);
+        long before[STOPPED];
+        for (int i = 0; i < STOPPED; i++) before[i] = stopped[i].count;
+        for (int i = 0; i < STOPPED; i++) {            // what a collector looks for: pointers on the stacks
+            int found = 0;
+            for (char* p = (char*)((unsigned long)stopped[i].sp & ~7ul); p < stopped[i].high; p += 8)
+                if (*(volatile long*)p == stopped[i].secret) { found = 1; break; }
+            if (!found) notFound++;
+        }
+        if (round % 20 == 0) usleep(500);
+        for (int i = 0; i < STOPPED; i++) if (stopped[i].count != before[i]) moved++;
+        stopRound++;
+        for (int i = 0; i < STOPPED; i++) pthread_kill(t[i], GO);
+        for (int i = 0; i < STOPPED; i++) sem_wait(&stopAck);
+        if (round % 10 == 0) usleep(200);
+    }
+    usleep(2000);
+    for (int i = 0; i < STOPPED; i++) if (i % KINDS != 2 && stopped[i].count == first[i]) stuck++;
+    stopEnd = 1;
+    for (int i = 0; i < STOPPED; i++) sem_post(&never);
+    long wrongResults = 0;
+    for (int i = 0; i < STOPPED; i++) {
+        void* r;
+        pthread_join(t[i], &r);
+        if ((long)r != stopped[i].secret) wrongResults++;
+    }
+    printf("stop the world: %d handlers finished, %ld threads moved while stopped, %ld never went on\n", restarts, moved, stuck);
+    printf("stop the world: %ld values not on the stacks, %ld registers lost, wrong stack: %d, %d keys cleaned up\n",
+           notFound, wrongResults, wrongStack, destroyed);
+}
+
 static void parallelTests(void)
 {
     pthread_t t[THREADS], f;
@@ -279,5 +423,6 @@ long thread_main(long n)
     futexTimeout("real time", 0x189, 0, 50);
     futexTimeout("time already past", 0x89, 1, -50);
     parallelTests();
+    stopTheWorld();
     return results;
 }

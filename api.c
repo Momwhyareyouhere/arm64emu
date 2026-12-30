@@ -45,6 +45,8 @@ uint64_t a64_call(Cpu* cpu, uint64_t fn, const uint64_t* args, int nargs)
 
 uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* a, uint64_t* fpResult)
 {
+    int wasOutside = cpu->outside;    // (before its registers and stack change)
+    if (wasOutside) goInside(cpu);
     for (int i = 0; i < a->nv && i < 8; i++) {
         memset(&cpu->vr[i], 0, sizeof cpu->vr[i]);
         cpu->vr[i].d[0] = a->v[i];
@@ -58,6 +60,7 @@ uint64_t a64_call_args(Cpu* cpu, uint64_t fn, const A64Args* a, uint64_t* fpResu
     uint64_t r = callGuest(cpu, fn, a->x, a->nx);
     if (fpResult) *fpResult = cpu->vr[0].d[0];
     cpu->sp = savedSp;
+    if (wasOutside) goOutside(cpu);
     return r;
 }
 

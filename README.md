@@ -23,6 +23,8 @@ ARM64 address is a real address), so loads and stores are plain memory accesses.
   mutexes, condition variables and semaphores wait with futexes
 - **A loader for Android libraries**: ELF `ET_DYN`, Android's packed `APS2` and
   `RELR` relocations, constructors, `dlopen`/`dlsym`/`dl_iterate_phdr`
+- **Signals between threads**: `pthread_kill`, `sigaction`, `sigsuspend` and
+  signal masks, which garbage collectors use to pause every thread
 - **A small Android C library**: the libc, math and pthread functions such
   libraries import run natively on the PC (`hostlib.c`, `threads.c`)
 
@@ -102,7 +104,7 @@ An unknown instruction stops the emulator with its encoding and address.
 | `fpsimd.c` | floating point and SIMD |
 | `loader.c` | loading, relocating and linking libraries |
 | `hostlib.c` | the C library functions, run natively |
-| `threads.c` | threads, mutexes, semaphores, condition variables |
+| `threads.c` | threads, mutexes, semaphores, condition variables, signals between threads |
 | `jit.c`, `jit.h` | the JIT: ARM64 blocks translated into x86-64 code |
 | `profile.c` | the profiler (`ARM64EMU_PROFILE`) |
 | `api.c`, `arm64emu.h`, `nativecall.S` | the library interface |
